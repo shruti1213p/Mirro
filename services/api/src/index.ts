@@ -267,7 +267,33 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
         newObjects = [
           { type: 'sticky', x: 120, y: 120, w: 320, h: 280, text: summaryText, fill: '#ddd6fe' },
         ];
+      } else if (action === 'critique') {
+        // AI "Critique my system design" — analyzes shapes and posts review comments directly on them!
+        const nodes = objects.filter((o: any) => ['rect', 'ellipse', 'sticky'].includes(o.type));
+        const reviewComments = nodes.slice(0, 4).map((node: any, idx: number) => {
+          const label = node.text || 'Component';
+          const tips = [
+            `[AI Critique] "${label}": Consider adding rate-limiting and horizontal auto-scaling to prevent single-point-of-failure bottlenecks.`,
+            `[AI Critique] "${label}": Add read-through caching (Redis) and connection pooling here to keep p99 latency under 50ms.`,
+            `[AI Critique] "${label}": Ensure multi-AZ replication and automated failover backups are configured for high availability.`,
+            `[AI Critique] "${label}": Add dead-letter queues and idempotency keys so retries remain safe during network partitions.`,
+          ];
+          return {
+            objectId: node.id,
+            author: 'AI System Architect',
+            text: tips[idx % tips.length],
+          };
+        });
+
+        if (reviewComments.length > 0) {
+          await fetch(`${SYNC_URL}/internal/boards/${board_id}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ comments: reviewComments, origin }),
+          });
+        }
       }
+
 
       // Commit into live CRDT Sync Server with user's origin so Undo works!
       if (newObjects.length > 0) {

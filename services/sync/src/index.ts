@@ -7,9 +7,13 @@ import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import crypto from 'crypto';
 import { Pool } from 'pg';
+import Redis from 'ioredis';
 
 const app = express();
 app.use(express.json());
+
+const PORT = Number(process.env.PORT) || 4001;
+const INSTANCE_ID = crypto.randomUUID();
 
 const pool = new Pool({
   host: 'localhost',
@@ -19,6 +23,10 @@ const pool = new Pool({
   database: 'mirro_db',
 });
 
+// Redis Pub/Sub clients for horizontal scaling across multiple server instances
+const redisPub = new Redis({ host: 'localhost', port: 6379 });
+const redisSub = new Redis({ host: 'localhost', port: 6379 });
+
 const docs = new Map<string, Y.Doc>();
 const loadingDocs = new Map<string, Promise<Y.Doc>>();
 const rooms = new Map<string, Set<any>>();
@@ -26,7 +34,25 @@ const updateCounts = new Map<string, number>();
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Compact incremental updates into a single snapshot
+// Listen for CRDT updates published by OTHER sync server instances
+redisSub.psubscribe('mirro:sync:*');
+redisSub.on('pmessage', async (_pattern, channel, message) => {
+  try {
+    const payload = JSON.parse(message);
+    if (payload.sender === INSTANCE_ID) return; // Ignore our own messages
+
+    const boardId = channel.replace('mirro:sync:', '');
+    if (!docs.has(boardId)) return;
+
+    const doc = docs.get(boardId)!;
+    const updateBytes = Uint8Array.from(Buffer.from(payload.update, 'base64'));
+    // Tag origin as 'redis' so we don't re-publish or re-insert into Postgres
+    Y.applyUpdate(doc, updateBytes, 'redis');
+  } catch (err) {
+    console.error('Redis sync error:', err);
+  }
+});
+
 async function compactBoard(boardId: string, doc: Y.Doc, label?: string) {
   if (!UUID_REGEX.test(boardId)) return;
   const fullState = Buffer.from(Y.encodeStateAsUpdate(doc));
@@ -40,7 +66,6 @@ async function compactBoard(boardId: string, doc: Y.Doc, label?: string) {
   updateCounts.set(boardId, 0);
 }
 
-// Load latest snapshot + incremental updates from Postgres
 async function getOrCreateDoc(boardId: string): Promise<Y.Doc> {
   if (docs.has(boardId)) return docs.get(boardId)!;
   if (loadingDocs.has(boardId)) return loadingDocs.get(boardId)!;
@@ -48,36 +73,45 @@ async function getOrCreateDoc(boardId: string): Promise<Y.Doc> {
   const loadPromise = (async () => {
     const doc = new Y.Doc();
     doc.getMap('objects');
+    doc.getMap('comments');
 
     if (UUID_REGEX.test(boardId)) {
-      // Ensure board row exists if accessed directly
       await pool.query(
         'INSERT INTO boards (id, title) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING',
         [boardId, 'Untitled Board']
       );
 
-      // 1. Load latest snapshot
       const snapRes = await pool.query(
         'SELECT doc_state FROM board_snapshots WHERE board_id = $1 ORDER BY created_at DESC LIMIT 1',
         [boardId]
       );
       if (snapRes.rows.length > 0) {
-        Y.applyUpdate(doc, new Uint8Array(snapRes.rows[0].doc_state));
+        Y.applyUpdate(doc, new Uint8Array(snapRes.rows[0].doc_state), 'storage');
       }
 
-      // 2. Apply any incremental updates saved after that snapshot
       const updRes = await pool.query(
         'SELECT update_blob FROM board_updates WHERE board_id = $1 ORDER BY id ASC',
         [boardId]
       );
       for (const row of updRes.rows) {
-        Y.applyUpdate(doc, new Uint8Array(row.update_blob));
+        Y.applyUpdate(doc, new Uint8Array(row.update_blob), 'storage');
       }
       updateCounts.set(boardId, updRes.rows.length);
     }
 
-    // Persist every new CRDT update to Postgres
-    doc.on('update', async (update: Uint8Array) => {
+    // Persist & publish local CRDT updates to Redis for other server instances
+    doc.on('update', async (update: Uint8Array, origin: any) => {
+      if (origin === 'redis' || origin === 'storage') return;
+
+      // Publish to Redis Pub/Sub so Instance 2 stays synced in realtime
+      redisPub.publish(
+        `mirro:sync:${boardId}`,
+        JSON.stringify({
+          sender: INSTANCE_ID,
+          update: Buffer.from(update).toString('base64'),
+        })
+      );
+
       if (!UUID_REGEX.test(boardId)) return;
       try {
         await pool.query(
@@ -87,7 +121,6 @@ async function getOrCreateDoc(boardId: string): Promise<Y.Doc> {
         const count = (updateCounts.get(boardId) || 0) + 1;
         updateCounts.set(boardId, count);
 
-        // Compact every 50 updates for fast <2s loads
         if (count >= 50) {
           await compactBoard(boardId, doc);
         }
@@ -105,7 +138,7 @@ async function getOrCreateDoc(boardId: string): Promise<Y.Doc> {
   return loadPromise;
 }
 
-// --- INTERNAL API FOR REST SERVER ---
+// --- INTERNAL API FOR REST & AI WORKER ---
 app.get('/internal/boards/:boardId/objects', async (req, res) => {
   const doc = await getOrCreateDoc(req.params.boardId);
   const yObjects = doc.getMap('objects');
@@ -134,14 +167,12 @@ app.post('/internal/boards/:boardId/objects', async (req, res) => {
   res.status(201).json({ id });
 });
 
-// Create multiple objects in a single undoable CRDT transaction (Used by AI Facilitator)
 app.post('/internal/boards/:boardId/objects/batch', async (req, res) => {
   const doc = await getOrCreateDoc(req.params.boardId);
   const yObjects = doc.getMap('objects');
   const { objects = [], origin = 'ai-facilitator' } = req.body;
   const createdIds: string[] = [];
 
-  // Tagging the transaction with 'origin' lets the triggering user Undo the AI edit!
   doc.transact(() => {
     for (const item of objects) {
       const id = item.id || crypto.randomUUID();
@@ -157,7 +188,6 @@ app.post('/internal/boards/:boardId/objects/batch', async (req, res) => {
 
   res.status(201).json({ ids: createdIds });
 });
-
 
 app.patch('/internal/boards/:boardId/objects/:id', async (req, res) => {
   const doc = await getOrCreateDoc(req.params.boardId);
@@ -177,14 +207,33 @@ app.patch('/internal/boards/:boardId/objects/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-// Create a manual named version snapshot
-app.post('/internal/boards/:boardId/snapshots', async (req, res) => {
+// Post AI critique comments directly onto board objects
+app.post('/internal/boards/:boardId/comments', async (req, res) => {
   const doc = await getOrCreateDoc(req.params.boardId);
-  await compactBoard(req.params.boardId, doc, req.body.label || 'Manual checkpoint');
+  const yComments = doc.getMap('comments');
+  const { comments = [], origin = 'ai-facilitator' } = req.body;
+
+  doc.transact(() => {
+    for (const c of comments) {
+      let arr = yComments.get(c.objectId);
+      if (!(arr instanceof Y.Array)) {
+        arr = new Y.Array();
+        yComments.set(c.objectId, arr);
+      }
+      arr.push([
+        {
+          id: crypto.randomUUID(),
+          author: c.author || 'AI Architect',
+          text: c.text,
+          time: new Date().toLocaleTimeString(),
+        },
+      ]);
+    }
+  }, origin);
+
   res.status(201).json({ ok: true });
 });
 
-// List saved version snapshots for a board
 app.get('/internal/boards/:boardId/snapshots', async (req, res) => {
   if (!UUID_REGEX.test(req.params.boardId)) {
     return res.json({ snapshots: [] });
@@ -196,7 +245,12 @@ app.get('/internal/boards/:boardId/snapshots', async (req, res) => {
   res.json({ snapshots: result.rows });
 });
 
-// Restore a board to a specific snapshot (broadcasts live to all connected browsers!)
+app.post('/internal/boards/:boardId/snapshots', async (req, res) => {
+  const doc = await getOrCreateDoc(req.params.boardId);
+  await compactBoard(req.params.boardId, doc, req.body.label || 'Manual checkpoint');
+  res.status(201).json({ ok: true });
+});
+
 app.post('/internal/boards/:boardId/snapshots/:snapshotId/restore', async (req, res) => {
   const { boardId, snapshotId } = req.params;
   if (!UUID_REGEX.test(boardId)) {
@@ -218,7 +272,6 @@ app.post('/internal/boards/:boardId/snapshots/:snapshotId/restore', async (req, 
   const targetObjects = targetDoc.getMap('objects');
   const liveObjects = liveDoc.getMap('objects');
 
-  // Replace live objects with restored snapshot state inside a single CRDT transaction
   liveDoc.transact(() => {
     Array.from(liveObjects.keys()).forEach((key) => liveObjects.delete(key));
     targetObjects.forEach((val, key) => {
@@ -233,8 +286,7 @@ app.post('/internal/boards/:boardId/snapshots/:snapshotId/restore', async (req, 
   res.json({ ok: true });
 });
 
-
-// --- WEBSOCKET SERVER FOR LIVE BROWSERS ---
+// --- WEBSOCKET SERVER ---
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
@@ -279,6 +331,6 @@ wss.on('connection', async (ws, req) => {
   });
 });
 
-server.listen(4001, () => {
-  console.log('Sync server (with Postgres persistence) running on http://localhost:4001');
+server.listen(PORT, () => {
+  console.log(`Sync server [${INSTANCE_ID.slice(0, 6)}] running on http://localhost:${PORT} (Redis Pub/Sub enabled)`);
 });

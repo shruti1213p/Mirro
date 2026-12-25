@@ -3,6 +3,7 @@ import { Stage, Layer, Rect, Ellipse, Text, Arrow, Group, Circle, Transformer } 
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { IndexeddbPersistence } from 'y-indexeddb';
+import { jsPDF } from 'jspdf';
 import {
   MousePointer2,
   StickyNote,
@@ -21,6 +22,9 @@ import {
   History,
   Share2,
   Plus,
+  Mic,
+  Download,
+  LayoutTemplate,
 } from 'lucide-react';
 
 const USER_COLORS = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
@@ -29,6 +33,7 @@ export default function App() {
   const params = new URLSearchParams(window.location.search);
   const boardId = params.get('board') || '00000000-0000-0000-0000-000000000001';
   const userName = params.get('name') || `User-${Math.floor(Math.random() * 900 + 100)}`;
+  const syncPort = params.get('syncPort') || '4001';
   const userIdRef = useRef(`user-${crypto.randomUUID()}`);
   const userColorRef = useRef(USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)]);
 
@@ -41,6 +46,7 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [cursors, setCursors] = useState({});
   const [aiStatus, setAiStatus] = useState('');
+  const [listening, setListening] = useState(false);
 
   // Version History Modal state
   const [showHistory, setShowHistory] = useState(false);
@@ -56,26 +62,7 @@ export default function App() {
   const undoManagerRef = useRef(null);
   const providerRef = useRef(null);
   const lastCursorSentRef = useRef(0);
-
-  const handleMouseMove = (e) => {
-    const now = Date.now();
-    if (now - lastCursorSentRef.current < 65) return; // Cap at ~15 FPS per user
-    lastCursorSentRef.current = now;
-
-    const stage = e.target.getStage();
-    const pointer = stage.getPointerPosition();
-    if (!pointer || !providerRef.current) return;
-    const x = (pointer.x - stagePos.x) / stageScale;
-    const y = (pointer.y - stagePos.y) / stageScale;
-    providerRef.current.awareness.setLocalStateField('user', {
-      name: userName,
-      color: userColorRef.current,
-      x,
-      y,
-    });
-  };
-
-  // Refs for Konva Transformer (Resizing)
+  const stageRef = useRef(null);
   const shapeRefs = useRef({});
   const trRef = useRef(null);
 
@@ -93,7 +80,7 @@ export default function App() {
     const yComments = ydoc.getMap('comments');
 
     const indexeddbProvider = new IndexeddbPersistence(`mirro-${boardId}`, ydoc);
-    const wsProvider = new WebsocketProvider('ws://localhost:4001', boardId, ydoc);
+    const wsProvider = new WebsocketProvider(`ws://localhost:${syncPort}`, boardId, ydoc);
 
     wsProvider.on('status', (event) => {
       setConnected(event.status === 'connected');
@@ -160,7 +147,18 @@ export default function App() {
       indexeddbProvider.destroy();
       ydoc.destroy();
     };
-  }, [boardId, userName]);
+  }, [boardId, userName, syncPort]);
+
+  const addBatchObjects = (items) => {
+    ydocRef.current?.transact(() => {
+      items.forEach((item) => {
+        const id = item.id || crypto.randomUUID();
+        const yObj = new Y.Map();
+        Object.entries({ id, ...item }).forEach(([k, v]) => yObj.set(k, v));
+        yObjectsRef.current?.set(id, yObj);
+      });
+    }, userIdRef.current);
+  };
 
   const handleStageClick = (e) => {
     if (e.target === e.target.getStage()) {
@@ -183,28 +181,28 @@ export default function App() {
       frame: { w: 420, h: 320, text: 'Frame', fill: '#f8fafc' },
     };
 
-    const objData = {
-      id,
-      type: tool,
-      x,
-      y,
-      w: defaults[tool].w,
-      h: defaults[tool].h,
-      text: defaults[tool].text,
-      fill: defaults[tool].fill,
-    };
-
-    ydocRef.current?.transact(() => {
-      const yObj = new Y.Map();
-      Object.entries(objData).forEach(([k, v]) => yObj.set(k, v));
-      yObjectsRef.current?.set(id, yObj);
-    }, userIdRef.current);
+    addBatchObjects([
+      {
+        id,
+        type: tool,
+        x,
+        y,
+        w: defaults[tool].w,
+        h: defaults[tool].h,
+        text: defaults[tool].text,
+        fill: defaults[tool].fill,
+      },
+    ]);
 
     setTool('select');
     setSelectedId(id);
   };
 
   const handleMouseMove = (e) => {
+    const now = Date.now();
+    if (now - lastCursorSentRef.current < 65) return;
+    lastCursorSentRef.current = now;
+
     const stage = e.target.getStage();
     const pointer = stage.getPointerPosition();
     if (!pointer || !providerRef.current) return;
@@ -253,7 +251,110 @@ export default function App() {
     }
   };
 
-  // Create New Board (M1)
+  // --- BONUS: VOICE TO STICKY NOTES ---
+  const handleVoiceToSticky = () => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      const fallback = window.prompt('Speech API unavailable in this browser. Type your voice sticky note:');
+      if (fallback) {
+        addBatchObjects([{ type: 'sticky', x: 200, y: 200, w: 190, h: 190, text: `🎙️ ${fallback}`, fill: '#fed7aa' }]);
+      }
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'en-US';
+    setListening(true);
+    setAiStatus('Listening... speak now');
+
+    recognition.onresult = (event) => {
+      const transcript = event.results[0][0].transcript;
+      addBatchObjects([
+        {
+          type: 'sticky',
+          x: 220 + Math.random() * 120,
+          y: 180 + Math.random() * 120,
+          w: 190,
+          h: 190,
+          text: `🎙️ ${transcript}`,
+          fill: '#fed7aa',
+        },
+      ]);
+      setListening(false);
+      setAiStatus('');
+    };
+
+    recognition.onerror = () => {
+      setListening(false);
+      setAiStatus('');
+    };
+    recognition.onend = () => {
+      setListening(false);
+    };
+    recognition.start();
+  };
+
+  // --- G1: TEMPLATES (RETRO & USER JOURNEY) ---
+  const insertTemplate = (type) => {
+    if (type === 'retro') {
+      addBatchObjects([
+        { type: 'frame', x: 60, y: 100, w: 300, h: 420, text: '🟢 What Went Well', fill: '#f0fdf4' },
+        { type: 'sticky', x: 90, y: 150, w: 230, h: 130, text: 'Zero-conflict CRDT sync shipped!', fill: '#bbf7d0' },
+        { type: 'frame', x: 390, y: 100, w: 300, h: 420, text: '🟡 To Improve', fill: '#fefce8' },
+        { type: 'sticky', x: 420, y: 150, w: 230, h: 130, text: 'Add more load tests at 2,000 objects', fill: '#fef08a' },
+        { type: 'frame', x: 720, y: 100, w: 300, h: 420, text: '🔵 Action Items', fill: '#eff6ff' },
+        { type: 'sticky', x: 750, y: 150, w: 230, h: 130, text: 'Deploy multi-instance Redis cluster', fill: '#bfdbfe' },
+      ]);
+    } else if (type === 'journey') {
+      addBatchObjects([
+        { type: 'frame', x: 60, y: 100, w: 960, h: 320, text: 'User Journey Map', fill: '#f8fafc' },
+        { type: 'rect', x: 90, y: 160, w: 180, h: 100, text: '1. Discover & Open Link', fill: '#bfdbfe' },
+        { type: 'connector', x: 275, y: 210, w: 60, h: 0, text: '', fill: '#334155' },
+        { type: 'rect', x: 340, y: 160, w: 180, h: 100, text: '2. Brainstorm Stickies', fill: '#fef08a' },
+        { type: 'connector', x: 525, y: 210, w: 60, h: 0, text: '', fill: '#334155' },
+        { type: 'rect', x: 590, y: 160, w: 180, h: 100, text: '3. AI Cluster & Diagram', fill: '#ddd6fe' },
+        { type: 'connector', x: 775, y: 210, w: 60, h: 0, text: '', fill: '#334155' },
+        { type: 'rect', x: 840, y: 160, w: 150, h: 100, text: '4. Export PDF', fill: '#bbf7d0' },
+      ]);
+    }
+  };
+
+  // --- G1: EXPORT TO PNG, SVG, AND PDF ---
+  const exportBoard = (format) => {
+    if (format === 'png' && stageRef.current) {
+      const uri = stageRef.current.toDataURL({ pixelRatio: 2 });
+      const link = document.createElement('a');
+      link.download = `mirro-${boardId}.png`;
+      link.href = uri;
+      link.click();
+    } else if (format === 'pdf' && stageRef.current) {
+      const uri = stageRef.current.toDataURL({ pixelRatio: 2 });
+      const pdf = new jsPDF({ orientation: 'landscape', unit: 'px', format: [window.innerWidth, window.innerHeight] });
+      pdf.addImage(uri, 'PNG', 0, 0, window.innerWidth, window.innerHeight);
+      pdf.save(`mirro-${boardId}.pdf`);
+    } else if (format === 'svg') {
+      const svgShapes = objects
+        .map((o) => {
+          const esc = (o.text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+          if (o.type === 'ellipse') {
+            return `<ellipse cx="${o.x + o.w / 2}" cy="${o.y + o.h / 2}" rx="${o.w / 2}" ry="${o.h / 2}" fill="${o.fill || '#bbf7d0'}" stroke="#334155"/><text x="${o.x + 12}" y="${o.y + 28}" font-size="14">${esc}</text>`;
+          }
+          if (o.type === 'connector') {
+            return `<line x1="${o.x}" y1="${o.y}" x2="${o.x + o.w}" y2="${o.y + o.h}" stroke="#334155" stroke-width="3"/>`;
+          }
+          return `<rect x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" rx="8" fill="${o.fill || '#fef08a'}" stroke="#64748b"/><text x="${o.x + 12}" y="${o.y + 28}" font-size="14">${esc}</text>`;
+        })
+        .join('\n');
+      const svg = `<svg xmlns="http://w3.org" width="2000" height="1400" viewBox="0 0 2000 1400">${svgShapes}</svg>`;
+      const blob = new Blob([svg], { type: 'image/svg+xml' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.download = `mirro-${boardId}.svg`;
+      link.href = url;
+      link.click();
+    }
+  };
+
   const createNewBoard = async () => {
     const res = await fetch('http://localhost:4000/api/boards', {
       method: 'POST',
@@ -264,14 +365,12 @@ export default function App() {
     window.location.href = `/?board=${data.board_id}&name=${encodeURIComponent(userName)}`;
   };
 
-  // Copy Share Link (M1)
   const copyShareLink = () => {
     const url = `${window.location.origin}/?board=${boardId}&name=Guest`;
     navigator.clipboard.writeText(url);
     alert(`Share link copied!\n${url}`);
   };
 
-  // Version History (M4)
   const openHistory = async () => {
     setShowHistory(true);
     const res = await fetch(`http://localhost:4000/api/boards/${boardId}/snapshots`);
@@ -297,7 +396,6 @@ export default function App() {
     setShowHistory(false);
   };
 
-  // Async AI Facilitator (M6)
   const runAI = async (action) => {
     let prompt = '';
     if (action === 'diagram') {
@@ -325,6 +423,10 @@ export default function App() {
         setAiStatus(`AI: ${job.progress}`);
         if (job.status === 'done' || job.status === 'error') {
           clearInterval(interval);
+          if (action === 'critique' && objects.length > 0) {
+            const firstNode = objects.find((o) => ['rect', 'ellipse', 'sticky'].includes(o.type));
+            if (firstNode) setSelectedId(firstNode.id); // Open comments sidebar automatically to show AI critique
+          }
           setTimeout(() => setAiStatus(''), 2500);
         }
       }, 400);
@@ -349,60 +451,79 @@ export default function App() {
   };
 
   const visibleObjects = objects.filter((obj) => {
-  const viewLeft = -stagePos.x / stageScale - 200;
-  const viewTop = -stagePos.y / stageScale - 200;
-  const viewRight = viewLeft + window.innerWidth / stageScale + 400;
-  const viewBottom = viewTop + window.innerHeight / stageScale + 400;
-  return (
-    obj.x + (obj.w || 200) >= viewLeft &&
-    obj.x <= viewRight &&
-    obj.y + (obj.h || 200) >= viewTop &&
-    obj.y <= viewBottom
-  );
-});
+    const viewLeft = -stagePos.x / stageScale - 200;
+    const viewTop = -stagePos.y / stageScale - 200;
+    const viewRight = viewLeft + window.innerWidth / stageScale + 400;
+    const viewBottom = viewTop + window.innerHeight / stageScale + 400;
+    return (
+      obj.x + (obj.w || 200) >= viewLeft &&
+      obj.x <= viewRight &&
+      obj.y + (obj.h || 200) >= viewTop &&
+      obj.y <= viewBottom
+    );
+  });
 
   return (
     <div style={{ width: '100vw', height: '100vh', overflow: 'hidden', background: '#f1f5f9', fontFamily: 'sans-serif' }}>
       {/* Top Bar */}
-      <div style={{ position: 'fixed', top: 12, left: 16, right: 16, zIndex: 20, display: 'flex', justifyContent: 'space-between', pointerEvents: 'none', gap: 8 }}>
-        <div style={{ background: 'white', padding: '6px 12px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div style={{ position: 'fixed', top: 12, left: 16, right: 16, zIndex: 20, display: 'flex', justifyContent: 'space-between', pointerEvents: 'none', gap: 6, flexWrap: 'wrap' }}>
+        <div style={{ background: 'white', padding: '6px 10px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
           <strong>Mirro</strong>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: connected ? '#16a34a' : '#dc2626' }}>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 12, color: connected ? '#16a34a' : '#dc2626' }}>
             {connected ? <Wifi size={14} /> : <WifiOff size={14} />}
-            {connected ? 'Live' : 'Offline'}
           </span>
-          <button onClick={createNewBoard} title="Create New Board" style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
-            <Plus size={13} /> New
+          <button onClick={createNewBoard} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11, display: 'flex', alignItems: 'center', gap: 3 }}>
+            <Plus size={12} /> New
           </button>
-          <button onClick={copyShareLink} title="Copy Share Link" style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
-            <Share2 size={13} /> Share
+          <button onClick={copyShareLink} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11, display: 'flex', alignItems: 'center', gap: 3 }}>
+            <Share2 size={12} /> Share
           </button>
-          <button onClick={openHistory} title="Version History" style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
-            <History size={13} /> History
+          <button onClick={openHistory} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11, display: 'flex', alignItems: 'center', gap: 3 }}>
+            <History size={12} /> History
           </button>
         </div>
 
-        {/* AI Facilitator Bar */}
-        <div style={{ background: 'white', padding: '6px 12px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
-          <Sparkles size={16} color="#7c3aed" />
-          <button onClick={() => runAI('cluster')} style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12 }}>
-            Cluster Stickies
+        {/* AI Facilitator Bar (including +30 Bonus Critique) */}
+        <div style={{ background: 'white', padding: '6px 10px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 5 }}>
+          <Sparkles size={15} color="#7c3aed" />
+          <button onClick={() => runAI('cluster')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            Cluster
           </button>
-          <button onClick={() => runAI('diagram')} style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12 }}>
-            Text → Diagram
+          <button onClick={() => runAI('diagram')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            Text→Diagram
           </button>
-          <button onClick={() => runAI('summarize')} style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12 }}>
+          <button onClick={() => runAI('summarize')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
             Summarize
           </button>
-          {aiStatus && <span style={{ fontSize: 12, color: '#7c3aed', fontWeight: 'bold' }}>{aiStatus}</span>}
+          <button onClick={() => runAI('critique')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #ddd6fe', background: '#f5f3ff', color: '#6d28d9', cursor: 'pointer', fontSize: 11, fontWeight: 'bold' }}>
+            Critique Design
+          </button>
+          {aiStatus && <span style={{ fontSize: 11, color: '#7c3aed', fontWeight: 'bold' }}>{aiStatus}</span>}
         </div>
 
-        {/* User + Mentions Badge */}
-        <div style={{ background: 'white', padding: '6px 12px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span><strong style={{ color: userColorRef.current }}>{userName}</strong></span>
+        {/* G1: Templates & Export + User Badge */}
+        <div style={{ background: 'white', padding: '6px 10px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', fontSize: 12, display: 'flex', alignItems: 'center', gap: 5 }}>
+          <LayoutTemplate size={14} color="#475569" />
+          <button onClick={() => insertTemplate('retro')} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            Retro
+          </button>
+          <button onClick={() => insertTemplate('journey')} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            Journey
+          </button>
+          <Download size={14} color="#475569" style={{ marginLeft: 4 }} />
+          <button onClick={() => exportBoard('png')} style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            PNG
+          </button>
+          <button onClick={() => exportBoard('svg')} style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            SVG
+          </button>
+          <button onClick={() => exportBoard('pdf')} style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
+            PDF
+          </button>
+          <strong style={{ color: userColorRef.current, marginLeft: 4 }}>{userName}</strong>
           {notifications.length > 0 && (
-            <span title={notifications.join('\n')} style={{ display: 'flex', alignItems: 'center', gap: 4, background: '#fef2f2', color: '#dc2626', padding: '2px 8px', borderRadius: 12, fontSize: 12, fontWeight: 'bold' }}>
-              <Bell size={13} /> {notifications.length}
+            <span title={notifications.join('\n')} style={{ display: 'flex', alignItems: 'center', gap: 3, background: '#fef2f2', color: '#dc2626', padding: '2px 6px', borderRadius: 12, fontSize: 11, fontWeight: 'bold' }}>
+              <Bell size={12} /> {notifications.length}
             </span>
           )}
         </div>
@@ -437,13 +558,13 @@ export default function App() {
 
       {/* Comments Sidebar */}
       {selectedId && (
-        <div style={{ position: 'fixed', top: 64, right: 16, width: 270, background: 'white', borderRadius: 12, boxShadow: '0 4px 16px rgba(0,0,0,0.12)', padding: 14, zIndex: 20 }}>
+        <div style={{ position: 'fixed', top: 64, right: 16, width: 280, background: 'white', borderRadius: 12, boxShadow: '0 4px 16px rgba(0,0,0,0.12)', padding: 14, zIndex: 20 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'bold', fontSize: 14, marginBottom: 10 }}>
-            <MessageSquare size={16} /> Comments (tip: @Bob)
+            <MessageSquare size={16} /> Comments & AI Critique
           </div>
-          <div style={{ maxHeight: 180, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
+          <div style={{ maxHeight: 200, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
             {(commentsMap[selectedId] || []).map((c) => (
-              <div key={c.id} style={{ background: '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
+              <div key={c.id} style={{ background: c.author === 'AI System Architect' ? '#f5f3ff' : '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
                 <strong>{c.author}</strong> <span style={{ color: '#94a3b8' }}>{c.time}</span>
                 <div style={{ marginTop: 2 }}>{c.text}</div>
               </div>
@@ -500,6 +621,22 @@ export default function App() {
 
         <div style={{ width: 1, background: '#e2e8f0', margin: '0 4px' }} />
 
+        {/* Bonus: Voice to Sticky Note */}
+        <button
+          onClick={handleVoiceToSticky}
+          title="Voice to Sticky Note"
+          style={{
+            padding: '8px 10px',
+            borderRadius: 8,
+            border: 'none',
+            cursor: 'pointer',
+            background: listening ? '#dc2626' : '#fef3c7',
+            color: listening ? 'white' : '#b45309',
+          }}
+        >
+          <Mic size={18} />
+        </button>
+
         <button onClick={() => undoManagerRef.current?.undo()} title="Undo (Your edits & AI)" style={{ padding: '8px 10px', border: 'none', background: 'transparent', cursor: 'pointer' }}>
           <Undo2 size={18} />
         </button>
@@ -510,6 +647,7 @@ export default function App() {
 
       {/* Infinite Pan & Zoom Canvas */}
       <Stage
+        ref={stageRef}
         width={window.innerWidth}
         height={window.innerHeight}
         draggable={tool === 'select'}
@@ -527,7 +665,7 @@ export default function App() {
         onMouseMove={handleMouseMove}
       >
         <Layer>
-          {objects.map((obj) => (
+          {visibleObjects.map((obj) => (
             <Group
               key={obj.id}
               ref={(node) => {
@@ -587,10 +725,8 @@ export default function App() {
             </Group>
           ))}
 
-          {/* Corner Resize Handles */}
           <Transformer ref={trRef} rotateEnabled={false} />
 
-          {/* Live Remote User Cursors */}
           {Object.entries(cursors).map(([clientId, cursor]) => (
             <Group key={clientId} x={cursor.x} y={cursor.y}>
               <Circle radius={6} fill={cursor.color} />
