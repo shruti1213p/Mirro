@@ -59,6 +59,7 @@ In production, all services run in the cloud:
 cd services/sync
 npm install
 npx tsx src/index.ts
+```
 
 ### Start the API & AI Server (Port 4000)
 ```bash
@@ -66,12 +67,14 @@ cd services/api
 npm install
 npx tsx src/index.ts
 Use code with caution.
+```
 
 ### Start the Web Client (Port 5173)
 ```bash
 cd apps/web
 npm install
 npm run dev
+```
 
 ### Prerequisites
 - Node.js v20+
