@@ -6,7 +6,7 @@ Mirro is an infinite-canvas collaborative whiteboard built for team retrospectiv
 
 The application is live in production—no local setup is required to use it:
 
-- **Web App (Vercel):** https://vercel.app
+- **Web App (Vercel):** https://mirro-omega.vercel.app/
 - **API & AI Server (Render):** `https://<your-api-service>.onrender.com` *(Replace with your Render API URL)*
 - **Realtime CRDT Sync Server (Render):** `wss://<your-sync-service>.onrender.com` *(Replace with your Render Sync URL)*
 
@@ -53,6 +53,29 @@ In production, all services run in the cloud:
 ## Local Development (Optional)
 
 > *Skip this section if you are using the live Vercel deployment. Run these steps only if you want to develop or test locally without connecting to Render.*
+
+Start the Realtime Sync Server (Port 4001)
+
+bash
+cd services/sync
+npm install
+npx tsx src/index.ts
+Use code with caution.
+
+Start the API & AI Server (Port 4000)
+
+bash
+cd services/api
+npm install
+npx tsx src/index.ts
+Use code with caution.
+
+Start the Web Client (Port 5173)
+
+bash
+cd apps/web
+npm install
+npm run dev
 
 ### Prerequisites
 - Node.js v20+
