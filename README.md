@@ -54,25 +54,21 @@ In production, all services run in the cloud:
 
 > *Skip this section if you are using the live Vercel deployment. Run these steps only if you want to develop or test locally without connecting to Render.*
 
-Start the Realtime Sync Server (Port 4001)
-
-bash
+### Start the Realtime Sync Server (Port 4001)
+```bash
 cd services/sync
 npm install
 npx tsx src/index.ts
-Use code with caution.
 
-Start the API & AI Server (Port 4000)
-
-bash
+### Start the API & AI Server (Port 4000)
+```bash
 cd services/api
 npm install
 npx tsx src/index.ts
 Use code with caution.
 
-Start the Web Client (Port 5173)
-
-bash
+### Start the Web Client (Port 5173)
+```bash
 cd apps/web
 npm install
 npm run dev
