@@ -1,6 +1,10 @@
 **Mirro — Realtime Collaborative Whiteboard with AI Facilitator**
 
 Mirro is an infinite-canvas collaborative whiteboard built for team retrospectives, brainstorming, and system design sessions. Multiple users can edit simultaneously without conflicts, work offline with automatic state merging on reconnect, and invoke an asynchronous AI Facilitator that clusters sticky notes, generates editable diagrams from text, and summarizes boards—with every AI action synced live and undoable per user.
+## Live Deployment
+- **Web App (Vercel):** https://mirro-omega.vercel.app/
+- **API & AI Server (Render):** https://mirro-api-<your-id>.onrender.com
+- **Realtime CRDT Sync Server (Render):** wss://onrender.com
 
 Architecture Overview
 
@@ -74,9 +78,6 @@ cd apps/web
 npm install
 npm run dev
 Use code with caution.
-Open two browser tabs to test realtime collaboration, live cursors, comments (@Bob), offline edits, and the AI Facilitator:
-• http://localhost:5173/?board=00000000-0000-0000-0000-000000000001&name=Alice
-• http://localhost:5173/?board=00000000-0000-0000-0000-000000000001&name=Bob
 
 Automated Evaluation Endpoints
 
