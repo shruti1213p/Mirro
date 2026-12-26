@@ -9,7 +9,7 @@ app.use(cors());
 app.use(express.json());
 
 const PORT = Number(process.env.PORT) || 4000;
-const SYNC_URL = process.env.SYNC_URL || 'http://localhost:4001';
+const SYNC_URL = (process.env.SYNC_URL || 'http://localhost:4001').replace(/\/$/, '');
 const JWT_SECRET = process.env.JWT_SECRET || 'mirro-dev-secret-key';
 const ENABLE_EVAL_HOOKS = process.env.ENABLE_EVAL_HOOKS !== 'false';
 
@@ -56,6 +56,10 @@ async function initDb() {
   `);
   console.log('Postgres tables initialized.');
 }
+
+app.get('/', (_req: Request, res: Response) => {
+  res.json({ status: 'Mirro API running', syncUrl: SYNC_URL });
+});
 
 // --- AUTH & ROLE MIDDLEWARE (M1) ---
 interface AuthRequest extends Request {
@@ -179,7 +183,7 @@ app.patch(
   }
 );
 
-// --- ASYNC AI FACILITATOR (M6: Cluster, Text-to-Diagram, Summary) ---
+// --- ASYNC AI FACILITATOR (M6: Cluster, Text-to-Diagram, Summary, Critique) ---
 const aiJobs = new Map<string, { status: 'running' | 'done' | 'error'; progress: string; result?: any }>();
 
 app.get('/api/boards/:board_id/ai/jobs/:jobId', (req: Request, res: Response) => {
@@ -199,15 +203,22 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
 
   (async () => {
     try {
-      const currentRes = await fetch(`${SYNC_URL}/internal/boards/${board_id}/objects`);
-      const { objects = [] } = await currentRes.json();
+      const syncEndpoint = `${SYNC_URL}/internal/boards/${board_id}/objects`;
+      const currentRes = await fetch(syncEndpoint);
+      const rawSync = await currentRes.text();
+      let objects: any[] = [];
+      try {
+        objects = JSON.parse(rawSync).objects || [];
+      } catch {
+        throw new Error(`Sync Server unreachable at ${syncEndpoint} (HTTP ${currentRes.status})`);
+      }
 
       // Place new AI elements cleanly below existing objects
       const maxY = objects.reduce((max: number, o: any) => Math.max(max, (o.y || 0) + (o.h || 150)), 60);
       const startY = objects.length > 0 ? maxY + 60 : 80;
 
       aiJobs.set(jobId, { status: 'running', progress: 'Generating diagram & CRDT edits...' });
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 400));
 
       let newObjects: any[] = [];
 
@@ -383,7 +394,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
           body: JSON.stringify({ objects: newObjects, origin }),
         });
         if (!batchRes.ok) {
-          throw new Error(`Sync batch failed with status ${batchRes.status}`);
+          throw new Error(`Sync Server returned HTTP ${batchRes.status} on batch save`);
         }
       }
 
