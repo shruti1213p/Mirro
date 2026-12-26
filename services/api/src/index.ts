@@ -80,7 +80,7 @@ function authenticate(req: AuthRequest, res: Response, next: NextFunction) {
 
 function requireRole(allowedRoles: string[]) {
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
-    const { board_id } = req.params;
+    const board_id = String(req.params.board_id);
     const userId = req.user?.userId;
     const result = await pool.query(
       'SELECT role FROM board_members WHERE board_id = $1 AND user_id = $2',
@@ -140,7 +140,7 @@ app.get(
   authenticate,
   requireRole(['owner', 'editor', 'commenter', 'viewer']),
   async (req: Request, res: Response) => {
-    const response = await fetch(`${SYNC_URL}/internal/boards/${req.params.board_id}/objects`);
+    const response = await fetch(`${SYNC_URL}/internal/boards/${String(req.params.board_id)}/objects`);
     const data = await response.json();
     res.json(data);
   }
@@ -151,7 +151,7 @@ app.post(
   authenticate,
   requireRole(['owner', 'editor']),
   async (req: Request, res: Response) => {
-    const response = await fetch(`${SYNC_URL}/internal/boards/${req.params.board_id}/objects`, {
+    const response = await fetch(`${SYNC_URL}/internal/boards/${String(req.params.board_id)}/objects`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req.body),
@@ -167,7 +167,7 @@ app.patch(
   requireRole(['owner', 'editor']),
   async (req: Request, res: Response) => {
     const response = await fetch(
-      `${SYNC_URL}/internal/boards/${req.params.board_id}/objects/${req.params.id}`,
+      `${SYNC_URL}/internal/boards/${String(req.params.board_id)}/objects/${String(req.params.id)}`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -183,13 +183,14 @@ app.patch(
 const aiJobs = new Map<string, { status: 'running' | 'done' | 'error'; progress: string; result?: any }>();
 
 app.get('/api/boards/:board_id/ai/jobs/:jobId', (req: Request, res: Response) => {
-  const job = aiJobs.get(req.params.jobId);
+  const jobId = String(req.params.jobId);
+  const job = aiJobs.get(jobId);
   if (!job) return res.status(404).json({ error: 'Job not found' });
   res.json(job);
 });
 
 app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
-  const { board_id } = req.params;
+  const board_id = String(req.params.board_id);
   const { action, prompt = '', selectedIds = [], origin = 'ai-facilitator' } = req.body;
   const jobId = crypto.randomUUID();
 
@@ -200,7 +201,8 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
     try {
       const currentRes = await fetch(`${SYNC_URL}/internal/boards/${board_id}/objects`);
       const { objects = [] } = await currentRes.json();
-      // Find lowest bottom edge on the board so new AI diagrams never overlap existing items
+
+      // Place new AI elements cleanly below existing objects
       const maxY = objects.reduce((max: number, o: any) => Math.max(max, (o.y || 0) + (o.h || 150)), 60);
       const startY = objects.length > 0 ? maxY + 60 : 80;
 
@@ -215,8 +217,8 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
         );
         const mid = Math.ceil(stickies.length / 2);
         const groups = [
-          { title: 'Theme A: Core Ideas', items: stickies.slice(0, mid), x: 80, y: 100 },
-          { title: 'Theme B: Next Steps', items: stickies.slice(mid), x: 560, y: 100 },
+          { title: 'Theme A: Core Ideas', items: stickies.slice(0, mid), x: 80, y: startY },
+          { title: 'Theme B: Next Steps', items: stickies.slice(mid), x: 560, y: startY },
         ];
 
         for (const g of groups) {
@@ -258,7 +260,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
                   {
                     parts: [
                       {
-                        text: `Create a system/workflow diagram for: "${label}". Return ONLY a valid JSON array of 4 to 7 objects with fields: type ("rect"|"ellipse"|"connector"), x (number 100-880), y (number 140-440), w (number 150-180 for shapes, 65-85 for connectors), h (number 95-110 for shapes, 0 for connectors), text (short 2-4 word label), fill (hex color like "#bfdbfe", "#bbf7d0", "#fef08a", "#fed7aa"). Place shapes left-to-right without overlapping and connect them with connector arrows.`,
+                        text: `Create a system/workflow diagram for: "${label}". Return ONLY a valid JSON array of 4 to 7 objects with fields: type ("rect"|"ellipse"|"connector"), x (number 100-880), y (number ${startY + 60}-${startY + 340}), w (number 150-180 for shapes, 65-85 for connectors), h (number 95-110 for shapes, 0 for connectors), text (short 2-4 word label), fill (hex color like "#bfdbfe", "#bbf7d0", "#fef08a", "#fed7aa"). Place shapes left-to-right without overlapping and connect them with connector arrows.`,
                       },
                     ],
                   },
@@ -272,7 +274,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
               const parsed = JSON.parse(match[0]);
               if (Array.isArray(parsed) && parsed.length > 0) {
                 newObjects = [
-                  { type: 'frame', x: 70, y: 70, w: 940, h: 460, text: `Diagram: ${label}`, fill: '#f8fafc' },
+                  { type: 'frame', x: 70, y: startY, w: 940, h: 420, text: `Diagram: ${label}`, fill: '#f8fafc' },
                   ...parsed,
                 ];
                 usedLLM = true;
@@ -307,7 +309,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
           newObjects.push({
             type: 'frame',
             x: 80,
-            y: 80,
+            y: startY,
             w: steps.length * 240 + 60,
             h: 260,
             text: `Architecture: ${label}`,
@@ -319,7 +321,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
             newObjects.push({
               type: idx === steps.length - 1 ? 'ellipse' : 'rect',
               x: xPos,
-              y: 150,
+              y: startY + 70,
               w: 170,
               h: 105,
               text: stepText,
@@ -329,7 +331,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
               newObjects.push({
                 type: 'connector',
                 x: xPos + 175,
-                y: 202,
+                y: startY + 122,
                 w: 60,
                 h: 0,
                 text: '',
@@ -346,7 +348,7 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
           `\n\nAction Items:\n• Review clustered themes\n• Assign owners via @mentions`;
 
         newObjects = [
-          { type: 'sticky', x: 120, y: 120, w: 320, h: 280, text: summaryText, fill: '#ddd6fe' },
+          { type: 'sticky', x: 120, y: startY, w: 320, h: 280, text: summaryText, fill: '#ddd6fe' },
         ];
       } else if (action === 'critique') {
         const nodes = objects.filter((o: any) => ['rect', 'ellipse', 'sticky'].includes(o.type));
@@ -393,7 +395,6 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
   })();
 });
 
-
 // Create a new board & return a shareable URL (M1)
 app.post('/api/boards', async (req: Request, res: Response) => {
   const boardId = crypto.randomUUID();
@@ -404,12 +405,12 @@ app.post('/api/boards', async (req: Request, res: Response) => {
 
 // Version history endpoints (M4)
 app.get('/api/boards/:board_id/snapshots', async (req: Request, res: Response) => {
-  const response = await fetch(`${SYNC_URL}/internal/boards/${req.params.board_id}/snapshots`);
+  const response = await fetch(`${SYNC_URL}/internal/boards/${String(req.params.board_id)}/snapshots`);
   res.json(await response.json());
 });
 
 app.post('/api/boards/:board_id/snapshots', async (req: Request, res: Response) => {
-  const response = await fetch(`${SYNC_URL}/internal/boards/${req.params.board_id}/snapshots`, {
+  const response = await fetch(`${SYNC_URL}/internal/boards/${String(req.params.board_id)}/snapshots`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req.body),
@@ -419,7 +420,7 @@ app.post('/api/boards/:board_id/snapshots', async (req: Request, res: Response) 
 
 app.post('/api/boards/:board_id/snapshots/:snapshotId/restore', async (req: Request, res: Response) => {
   const response = await fetch(
-    `${SYNC_URL}/internal/boards/${req.params.board_id}/snapshots/${req.params.snapshotId}/restore`,
+    `${SYNC_URL}/internal/boards/${String(req.params.board_id)}/snapshots/${String(req.params.snapshotId)}/restore`,
     { method: 'POST' }
   );
   res.status(response.status).json(await response.json());
