@@ -27,12 +27,23 @@ import {
   LayoutTemplate,
 } from 'lucide-react';
 
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:4001';
+
 const USER_COLORS = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
 
 export default function App() {
   const params = new URLSearchParams(window.location.search);
   const boardId = params.get('board') || '00000000-0000-0000-0000-000000000001';
-  const userName = params.get('name') || `User-${Math.floor(Math.random() * 900 + 100)}`;
+  const initialName = params.get('name') || localStorage.getItem('mirro_user_name') || '';
+  const urlToken = params.get('token') || '';
+  const hasDirectLink = Boolean(params.get('name') || params.get('token'));
+
+  const [userName, setUserName] = useState(initialName);
+  const [workspaceName, setWorkspaceName] = useState('Product & Engineering');
+  const [boardInput, setBoardInput] = useState(boardId);
+  const [hasJoined, setHasJoined] = useState(hasDirectLink);
+
   const syncPort = params.get('syncPort') || '4001';
   const userIdRef = useRef(`user-${crypto.randomUUID()}`);
   const userColorRef = useRef(USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)]);
@@ -42,6 +53,7 @@ export default function App() {
   const [commentInput, setCommentInput] = useState('');
   const [notifications, setNotifications] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
+  const [editingObj, setEditingObj] = useState(null);
   const [tool, setTool] = useState('select');
   const [connected, setConnected] = useState(false);
   const [cursors, setCursors] = useState({});
@@ -244,11 +256,34 @@ export default function App() {
     }, userIdRef.current);
   };
 
+  const deleteObject = (id) => {
+    if (!id) return;
+    ydocRef.current?.transact(() => {
+      yObjectsRef.current?.delete(id);
+    }, userIdRef.current);
+    if (selectedId === id) setSelectedId(null);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = document.activeElement?.tagName;
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId && tag !== 'INPUT' && tag !== 'TEXTAREA') {
+        deleteObject(selectedId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId]);
+
   const handleEditText = (obj) => {
-    const next = window.prompt('Edit text:', obj.text || '');
-    if (next !== null) {
-      updateObjectField(obj.id, { text: next });
-    }
+    if (obj.type === 'connector') return;
+    setEditingObj({ ...obj });
+  };
+
+  const commitInlineText = () => {
+    if (!editingObj) return;
+    updateObjectField(editingObj.id, { text: editingObj.text });
+    setEditingObj(null);
   };
 
   // --- BONUS: VOICE TO STICKY NOTES ---
@@ -366,7 +401,7 @@ export default function App() {
   };
 
   const copyShareLink = () => {
-    const url = `${window.location.origin}/?board=${boardId}&name=Guest`;
+    const url = `${window.location.origin}/?board=${boardId}`;
     navigator.clipboard.writeText(url);
     alert(`Share link copied!\n${url}`);
   };
@@ -405,7 +440,7 @@ export default function App() {
 
     setAiStatus('Starting AI...');
     try {
-      const res = await fetch(`http://localhost:4000/api/boards/${boardId}/ai`, {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/ai`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -415,24 +450,26 @@ export default function App() {
           origin: userIdRef.current,
         }),
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const { jobId } = await res.json();
 
       const interval = setInterval(async () => {
-        const statusRes = await fetch(`http://localhost:4000/api/boards/${boardId}/ai/jobs/${jobId}`);
+        const statusRes = await fetch(`${API_BASE}/api/boards/${boardId}/ai/jobs/${jobId}`);
         const job = await statusRes.json();
         setAiStatus(`AI: ${job.progress}`);
         if (job.status === 'done' || job.status === 'error') {
           clearInterval(interval);
           if (action === 'critique' && objects.length > 0) {
             const firstNode = objects.find((o) => ['rect', 'ellipse', 'sticky'].includes(o.type));
-            if (firstNode) setSelectedId(firstNode.id); // Open comments sidebar automatically to show AI critique
+            if (firstNode) setSelectedId(firstNode.id);
           }
           setTimeout(() => setAiStatus(''), 2500);
         }
       }, 400);
-    } catch {
-      setAiStatus('AI error');
-      setTimeout(() => setAiStatus(''), 2500);
+    } catch (err) {
+      console.error('runAI failed:', err);
+      setAiStatus(`AI error: ${err.message}`);
+      setTimeout(() => setAiStatus(''), 4000);
     }
   };
 
@@ -462,6 +499,86 @@ export default function App() {
       obj.y <= viewBottom
     );
   });
+  // FIRST PAGE: Clean Lobby for Name, Workspace & Board Selection (M1)
+  if (!hasJoined) {
+    const handleEnterBoard = async (e) => {
+      e.preventDefault();
+      const cleanName = userName.trim() || `Guest-${Math.floor(Math.random() * 900 + 100)}`;
+      setUserName(cleanName);
+      localStorage.setItem('mirro_user_name', cleanName);
+
+      // Update URL cleanly without page reload so Share links work immediately
+      const nextUrl = `${window.location.pathname}?board=${encodeURIComponent(boardInput)}`;
+      window.history.replaceState({}, '', nextUrl);
+      setHasJoined(true);
+    };
+
+    const handleCreateFreshBoard = async () => {
+      const cleanName = userName.trim() || `Guest-${Math.floor(Math.random() * 900 + 100)}`;
+      setUserName(cleanName);
+      localStorage.setItem('mirro_user_name', cleanName);
+
+      const res = await fetch(`${API_BASE}/api/boards`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `${workspaceName} Board` }),
+      });
+      const data = await res.json();
+      window.location.href = `/?board=${data.board_id}&name=${encodeURIComponent(cleanName)}`;
+    };
+
+    return (
+      <div style={{ width: '100vw', height: '100vh', background: 'linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>
+        <form onSubmit={handleEnterBoard} style={{ background: 'white', padding: 32, borderRadius: 16, boxShadow: '0 10px 30px rgba(0,0,0,0.08)', width: 400, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div>
+            <h1 style={{ fontSize: 24, margin: 0, color: '#0f172a' }}>Welcome to Mirro</h1>
+            <p style={{ fontSize: 13, color: '#64748b', marginTop: 4 }}>Realtime collaborative whiteboard & AI facilitator</p>
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 'bold', color: '#334155', marginBottom: 4 }}>Your Display Name</label>
+            <input
+              required
+              value={userName}
+              onChange={(e) => setUserName(e.target.value)}
+              placeholder="e.g., Shruti"
+              style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14 }}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 'bold', color: '#334155', marginBottom: 4 }}>Workspace</label>
+            <select
+              value={workspaceName}
+              onChange={(e) => setWorkspaceName(e.target.value)}
+              style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14, background: 'white' }}
+            >
+              <option value="Product & Engineering">Product & Engineering</option>
+              <option value="Design & Retros">Design & Retros</option>
+              <option value="Architecture Reviews">Architecture Reviews</option>
+            </select>
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 'bold', color: '#334155', marginBottom: 4 }}>Board ID (or paste invite ID)</label>
+            <input
+              value={boardInput}
+              onChange={(e) => setBoardInput(e.target.value)}
+              style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13, color: '#475569' }}
+            />
+          </div>
+
+          <button type="submit" style={{ padding: '12px', borderRadius: 8, border: 'none', background: '#2563eb', color: 'white', fontWeight: 'bold', fontSize: 14, cursor: 'pointer' }}>
+            Join Board →
+          </button>
+
+          <button type="button" onClick={handleCreateFreshBoard} style={{ padding: '10px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#f8fafc', color: '#334155', fontWeight: 'bold', fontSize: 13, cursor: 'pointer' }}>
+            + Create New Blank Board
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div style={{ width: '100vw', height: '100vh', overflow: 'hidden', background: '#f1f5f9', fontFamily: 'sans-serif' }}>
@@ -559,20 +676,30 @@ export default function App() {
       {/* Comments Sidebar */}
       {selectedId && (
         <div style={{ position: 'fixed', top: 64, right: 16, width: 280, background: 'white', borderRadius: 12, boxShadow: '0 4px 16px rgba(0,0,0,0.12)', padding: 14, zIndex: 20 }}>
+          {/* Color Picker + Delete Controls */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, paddingBottom: 10, borderBottom: '1px solid #e2e8f0' }}>
+            <div style={{ display: 'flex', gap: 5 }}>
+              {['#fef08a', '#bfdbfe', '#bbf7d0', '#fbcfe8', '#ddd6fe', '#fed7aa', '#fca5a5'].map((c) => (
+                <button
+                  key={c}
+                  onClick={() => updateObjectField(selectedId, { fill: c })}
+                  title="Change color"
+                  style={{ width: 20, height: 20, borderRadius: '50%', background: c, border: '1px solid #94a3b8', cursor: 'pointer' }}
+                />
+              ))}
+            </div>
+            <button
+              onClick={() => deleteObject(selectedId)}
+              style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: '#fee2e2', color: '#dc2626', fontSize: 11, fontWeight: 'bold', cursor: 'pointer' }}
+            >
+              Delete
+            </button>
+          </div>
+
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'bold', fontSize: 14, marginBottom: 10 }}>
             <MessageSquare size={16} /> Comments & AI Critique
           </div>
-          <div style={{ maxHeight: 200, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
-            {(commentsMap[selectedId] || []).map((c) => (
-              <div key={c.id} style={{ background: c.author === 'AI System Architect' ? '#f5f3ff' : '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
-                <strong>{c.author}</strong> <span style={{ color: '#94a3b8' }}>{c.time}</span>
-                <div style={{ marginTop: 2 }}>{c.text}</div>
-              </div>
-            ))}
-            {(commentsMap[selectedId] || []).length === 0 && (
-              <div style={{ color: '#94a3b8', fontSize: 12 }}>No comments yet.</div>
-            )}
-          </div>
+
           <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 6 }}>
             <input
               value={commentInput}
@@ -645,7 +772,41 @@ export default function App() {
         </button>
       </div>
 
-      {/* Infinite Pan & Zoom Canvas */}
+      {/* Inline On-Canvas Text Editor */}
+      {editingObj && (
+        <textarea
+          autoFocus
+          value={editingObj.text || ''}
+          onChange={(e) => setEditingObj({ ...editingObj, text: e.target.value })}
+          onBlur={commitInlineText}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              commitInlineText();
+            }
+            if (e.key === 'Escape') setEditingObj(null);
+          }}
+          style={{
+            position: 'fixed',
+            left: editingObj.x * stageScale + stagePos.x + 8,
+            top: editingObj.y * stageScale + stagePos.y + (editingObj.type === 'frame' ? -28 : 8),
+            width: Math.max(130, (editingObj.w - 16) * stageScale),
+            height: editingObj.type === 'frame' ? 30 : Math.max(70, (editingObj.h - 16) * stageScale),
+            fontSize: `${16 * stageScale}px`,
+            fontFamily: 'sans-serif',
+            background: 'rgba(255, 255, 255, 0.95)',
+            color: '#0f172a',
+            border: '2px solid #2563eb',
+            borderRadius: 6,
+            padding: 8,
+            resize: 'none',
+            outline: 'none',
+            zIndex: 40,
+            boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
+          }}
+        />
+      )}
+
       <Stage
         ref={stageRef}
         width={window.innerWidth}
@@ -655,6 +816,11 @@ export default function App() {
         scaleY={stageScale}
         x={stagePos.x}
         y={stagePos.y}
+        onDragMove={(e) => {
+          if (e.target === e.target.getStage()) {
+            setStagePos({ x: e.target.x(), y: e.target.y() });
+          }
+        }}
         onDragEnd={(e) => {
           if (e.target === e.target.getStage()) {
             setStagePos({ x: e.target.x(), y: e.target.y() });
@@ -664,6 +830,7 @@ export default function App() {
         onClick={handleStageClick}
         onMouseMove={handleMouseMove}
       >
+
         <Layer>
           {visibleObjects.map((obj) => (
             <Group

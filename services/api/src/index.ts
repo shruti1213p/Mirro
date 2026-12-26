@@ -8,19 +8,14 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const PORT = 4000;
-const SYNC_URL = 'http://localhost:4001';
+const PORT = Number(process.env.PORT) || 4000;
+const SYNC_URL = process.env.SYNC_URL || 'http://localhost:4001';
 const JWT_SECRET = process.env.JWT_SECRET || 'mirro-dev-secret-key';
-const ENABLE_EVAL_HOOKS = process.env.ENABLE_EVAL_HOOKS !== 'false'; // Enabled by default for local dev
+const ENABLE_EVAL_HOOKS = process.env.ENABLE_EVAL_HOOKS !== 'false';
 
-// Connect to the Postgres container running in Docker
-const pool = new Pool({
-  host: 'localhost',
-  port: 5432,
-  user: 'mirro',
-  password: 'mirro_password',
-  database: 'mirro_db',
-});
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
+  : new Pool({ host: 'localhost', port: 5432, user: 'mirro', password: 'mirro_password', database: 'mirro_db' });
 
 // Create core database tables automatically on startup
 async function initDb() {
@@ -201,14 +196,16 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
   aiJobs.set(jobId, { status: 'running', progress: 'Analyzing board objects...' });
   res.status(202).json({ jobId });
 
-  // Run asynchronously so the UI shows live progress
   (async () => {
     try {
       const currentRes = await fetch(`${SYNC_URL}/internal/boards/${board_id}/objects`);
       const { objects = [] } = await currentRes.json();
+      // Find lowest bottom edge on the board so new AI diagrams never overlap existing items
+      const maxY = objects.reduce((max: number, o: any) => Math.max(max, (o.y || 0) + (o.h || 150)), 60);
+      const startY = objects.length > 0 ? maxY + 60 : 80;
 
-      aiJobs.set(jobId, { status: 'running', progress: 'Generating layout & CRDT edits...' });
-      await new Promise((r) => setTimeout(r, 800)); // Simulate async worker step
+      aiJobs.set(jobId, { status: 'running', progress: 'Generating diagram & CRDT edits...' });
+      await new Promise((r) => setTimeout(r, 500));
 
       let newObjects: any[] = [];
 
@@ -216,11 +213,10 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
         const stickies = objects.filter(
           (o: any) => o.type === 'sticky' && (selectedIds.length === 0 || selectedIds.includes(o.id))
         );
-        // Group stickies into 2 themed frames on the canvas
         const mid = Math.ceil(stickies.length / 2);
         const groups = [
           { title: 'Theme A: Core Ideas', items: stickies.slice(0, mid), x: 80, y: 100 },
-          { title: 'Theme B: Action & Next Steps', items: stickies.slice(mid), x: 560, y: 100 },
+          { title: 'Theme B: Next Steps', items: stickies.slice(mid), x: 560, y: 100 },
         ];
 
         for (const g of groups) {
@@ -247,16 +243,101 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
           });
         }
       } else if (action === 'diagram') {
-        // Text-to-Diagram: generates editable architecture shapes & connectors
-        const label = prompt || 'System Architecture';
-        newObjects = [
-          { type: 'frame', x: 80, y: 80, w: 860, h: 280, text: `Diagram: ${label}`, fill: '#f8fafc' },
-          { type: 'rect', x: 120, y: 160, w: 160, h: 90, text: 'Client / Web', fill: '#bfdbfe' },
-          { type: 'connector', x: 285, y: 205, w: 75, h: 0, text: '', fill: '#334155' },
-          { type: 'rect', x: 365, y: 160, w: 170, h: 90, text: 'API Gateway', fill: '#bbf7d0' },
-          { type: 'connector', x: 540, y: 205, w: 75, h: 0, text: '', fill: '#334155' },
-          { type: 'ellipse', x: 620, y: 150, w: 140, h: 110, text: 'Cache & DB', fill: '#fef08a' },
-        ];
+        const label = prompt || 'URL Shortener Architecture';
+        const apiKey = process.env.GEMINI_API_KEY;
+        let usedLLM = false;
+
+        if (apiKey) {
+          try {
+            const url = `https://googleapis.com{apiKey}`;
+            const aiRes = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    parts: [
+                      {
+                        text: `Create a system/workflow diagram for: "${label}". Return ONLY a valid JSON array of 4 to 7 objects with fields: type ("rect"|"ellipse"|"connector"), x (number 100-880), y (number 140-440), w (number 150-180 for shapes, 65-85 for connectors), h (number 95-110 for shapes, 0 for connectors), text (short 2-4 word label), fill (hex color like "#bfdbfe", "#bbf7d0", "#fef08a", "#fed7aa"). Place shapes left-to-right without overlapping and connect them with connector arrows.`,
+                      },
+                    ],
+                  },
+                ],
+              }),
+            });
+            const aiData = await aiRes.json();
+            const rawText = aiData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            const match = rawText.match(/\[[\s\S]*\]/);
+            if (match) {
+              const parsed = JSON.parse(match[0]);
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                newObjects = [
+                  { type: 'frame', x: 70, y: 70, w: 940, h: 460, text: `Diagram: ${label}`, fill: '#f8fafc' },
+                  ...parsed,
+                ];
+                usedLLM = true;
+              }
+            }
+          } catch (llmErr) {
+            console.warn('Gemini call skipped/failed, using built-in generator:', llmErr);
+          }
+        }
+
+        if (!usedLLM) {
+          const lower = label.toLowerCase();
+          let steps = ['Client Browser', 'Load Balancer', 'API Service', 'Database'];
+
+          if (lower.includes('url') || lower.includes('shortener')) {
+            steps = ['Client Browser', 'API Gateway + Redis', 'Short-Code Worker', 'Key-Value Store'];
+          } else if (lower.includes('chat') || lower.includes('whiteboard') || lower.includes('mirro')) {
+            steps = ['Web Canvas', 'WebSocket Sync Server', 'Redis Pub/Sub', 'Postgres Snapshots'];
+          } else {
+            const parts = label
+              .split(/->|,|\band\b|\bto\b|\bfor\b|\bof\b/i)
+              .map((s: string) => s.trim())
+              .filter((s: string) => s.length > 1);
+            if (parts.length >= 2) {
+              steps = parts.slice(0, 4);
+            } else {
+              steps = [`${label}: Input`, `${label}: API / Logic`, `${label}: Processing`, `${label}: Storage`];
+            }
+          }
+
+          const colors = ['#bfdbfe', '#bbf7d0', '#fef08a', '#ddd6fe'];
+          newObjects.push({
+            type: 'frame',
+            x: 80,
+            y: 80,
+            w: steps.length * 240 + 60,
+            h: 260,
+            text: `Architecture: ${label}`,
+            fill: '#f8fafc',
+          });
+
+          steps.forEach((stepText, idx) => {
+            const xPos = 110 + idx * 240;
+            newObjects.push({
+              type: idx === steps.length - 1 ? 'ellipse' : 'rect',
+              x: xPos,
+              y: 150,
+              w: 170,
+              h: 105,
+              text: stepText,
+              fill: colors[idx % colors.length],
+            });
+            if (idx < steps.length - 1) {
+              newObjects.push({
+                type: 'connector',
+                x: xPos + 175,
+                y: 202,
+                w: 60,
+                h: 0,
+                text: '',
+                fill: '#334155',
+              });
+            }
+          });
+        }
       } else if (action === 'summarize') {
         const texts = objects.filter((o: any) => o.text).map((o: any) => `• ${o.text}`).slice(0, 6);
         const summaryText =
@@ -268,15 +349,14 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
           { type: 'sticky', x: 120, y: 120, w: 320, h: 280, text: summaryText, fill: '#ddd6fe' },
         ];
       } else if (action === 'critique') {
-        // AI "Critique my system design" — analyzes shapes and posts review comments directly on them!
         const nodes = objects.filter((o: any) => ['rect', 'ellipse', 'sticky'].includes(o.type));
         const reviewComments = nodes.slice(0, 4).map((node: any, idx: number) => {
-          const label = node.text || 'Component';
+          const nodeLabel = node.text || 'Component';
           const tips = [
-            `[AI Critique] "${label}": Consider adding rate-limiting and horizontal auto-scaling to prevent single-point-of-failure bottlenecks.`,
-            `[AI Critique] "${label}": Add read-through caching (Redis) and connection pooling here to keep p99 latency under 50ms.`,
-            `[AI Critique] "${label}": Ensure multi-AZ replication and automated failover backups are configured for high availability.`,
-            `[AI Critique] "${label}": Add dead-letter queues and idempotency keys so retries remain safe during network partitions.`,
+            `[AI Critique] "${nodeLabel}": Consider adding rate-limiting and horizontal auto-scaling to prevent single-point-of-failure bottlenecks.`,
+            `[AI Critique] "${nodeLabel}": Add read-through caching (Redis) and connection pooling here to keep p99 latency under 50ms.`,
+            `[AI Critique] "${nodeLabel}": Ensure multi-AZ replication and automated failover backups are configured for high availability.`,
+            `[AI Critique] "${nodeLabel}": Add dead-letter queues and idempotency keys so retries remain safe during network partitions.`,
           ];
           return {
             objectId: node.id,
@@ -294,22 +374,25 @@ app.post('/api/boards/:board_id/ai', async (req: Request, res: Response) => {
         }
       }
 
-
-      // Commit into live CRDT Sync Server with user's origin so Undo works!
       if (newObjects.length > 0) {
-        await fetch(`${SYNC_URL}/internal/boards/${board_id}/objects/batch`, {
+        const batchRes = await fetch(`${SYNC_URL}/internal/boards/${board_id}/objects/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ objects: newObjects, origin }),
         });
+        if (!batchRes.ok) {
+          throw new Error(`Sync batch failed with status ${batchRes.status}`);
+        }
       }
 
       aiJobs.set(jobId, { status: 'done', progress: 'Completed!' });
     } catch (err: any) {
+      console.error('AI Job Error:', err);
       aiJobs.set(jobId, { status: 'error', progress: err.message || 'AI failed' });
     }
   })();
 });
+
 
 // Create a new board & return a shareable URL (M1)
 app.post('/api/boards', async (req: Request, res: Response) => {

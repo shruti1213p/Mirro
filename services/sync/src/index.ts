@@ -15,17 +15,13 @@ app.use(express.json());
 const PORT = Number(process.env.PORT) || 4001;
 const INSTANCE_ID = crypto.randomUUID();
 
-const pool = new Pool({
-  host: 'localhost',
-  port: 5432,
-  user: 'mirro',
-  password: 'mirro_password',
-  database: 'mirro_db',
-});
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
+  : new Pool({ host: 'localhost', port: 5432, user: 'mirro', password: 'mirro_password', database: 'mirro_db' });
 
-// Redis Pub/Sub clients for horizontal scaling across multiple server instances
-const redisPub = new Redis({ host: 'localhost', port: 6379 });
-const redisSub = new Redis({ host: 'localhost', port: 6379 });
+const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
+const redisPub = new Redis(redisUrl);
+const redisSub = new Redis(redisUrl);
 
 const docs = new Map<string, Y.Doc>();
 const loadingDocs = new Map<string, Promise<Y.Doc>>();
