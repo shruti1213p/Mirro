@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Stage, Layer, Rect, Ellipse, Text, Arrow, Group, Circle, Transformer } from 'react-konva';
+import { Stage, Layer, Rect, Ellipse, Text, Arrow, Line, Group, Circle, Transformer } from 'react-konva';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
 import { IndexeddbPersistence } from 'y-indexeddb';
@@ -12,6 +12,7 @@ import {
   Type,
   ArrowRight,
   Frame,
+  Pencil,
   Undo2,
   Redo2,
   Wifi,
@@ -25,26 +26,27 @@ import {
   Mic,
   Download,
   LayoutTemplate,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  Trash2,
 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:4001';
-
 const USER_COLORS = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
 
 export default function App() {
   const params = new URLSearchParams(window.location.search);
-  const boardId = params.get('board') || '00000000-0000-0000-0000-000000000001';
+  const initialBoard = params.get('board') || '00000000-0000-0000-0000-000000000001';
   const initialName = params.get('name') || localStorage.getItem('mirro_user_name') || '';
-  const urlToken = params.get('token') || '';
   const hasDirectLink = Boolean(params.get('name') || params.get('token'));
 
+  const [boardId, setBoardId] = useState(initialBoard);
   const [userName, setUserName] = useState(initialName);
   const [workspaceName, setWorkspaceName] = useState('Product & Engineering');
-  const [boardInput, setBoardInput] = useState(boardId);
   const [hasJoined, setHasJoined] = useState(hasDirectLink);
 
-  const syncPort = params.get('syncPort') || '4001';
   const userIdRef = useRef(`user-${crypto.randomUUID()}`);
   const userColorRef = useRef(USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)]);
 
@@ -55,10 +57,12 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [editingObj, setEditingObj] = useState(null);
   const [tool, setTool] = useState('select');
+  const [spacePressed, setSpacePressed] = useState(false);
   const [connected, setConnected] = useState(false);
   const [cursors, setCursors] = useState({});
   const [aiStatus, setAiStatus] = useState('');
   const [listening, setListening] = useState(false);
+  const [draftShape, setDraftShape] = useState(null);
 
   // Version History Modal state
   const [showHistory, setShowHistory] = useState(false);
@@ -77,22 +81,71 @@ export default function App() {
   const stageRef = useRef(null);
   const shapeRefs = useRef({});
   const trRef = useRef(null);
+  const isDrawingRef = useRef(false);
 
+  // Attach Transformer resize handles
   useEffect(() => {
     if (trRef.current) {
       const node = selectedId ? shapeRefs.current[selectedId] : null;
-      trRef.current.nodes(node ? [node] : []);
+      const selectedObj = objects.find((o) => o.id === selectedId);
+      if (node && selectedObj && selectedObj.type !== 'connector' && selectedObj.type !== 'pen') {
+        trRef.current.nodes([node]);
+      } else {
+        trRef.current.nodes([]);
+      }
       trRef.current.getLayer()?.batchDraw();
     }
   }, [selectedId, objects]);
 
+  // Keyboard shortcuts (Miro-style)
   useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        setSpacePressed(true);
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+        deleteObject(selectedId);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) undoManagerRef.current?.redo();
+        else undoManagerRef.current?.undo();
+        return;
+      }
+
+      const keyMap = { v: 'select', s: 'sticky', r: 'rect', o: 'ellipse', t: 'text', a: 'connector', p: 'pen', f: 'frame' };
+      if (keyMap[e.key.toLowerCase()]) {
+        setTool(keyMap[e.key.toLowerCase()]);
+      }
+    };
+
+    const onKeyUp = (e) => {
+      if (e.code === 'Space') setSpacePressed(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [selectedId]);
+
+  // Connect Yjs CRDT + WebSocket + IndexedDB
+  useEffect(() => {
+    if (!hasJoined) return;
+
     const ydoc = new Y.Doc();
     const yObjects = ydoc.getMap('objects');
     const yComments = ydoc.getMap('comments');
 
     const indexeddbProvider = new IndexeddbPersistence(`mirro-${boardId}`, ydoc);
-    const wsProvider = new WebsocketProvider(`ws://localhost:${syncPort}`, boardId, ydoc);
+    const wsProvider = new WebsocketProvider(WS_BASE, boardId, ydoc);
 
     wsProvider.on('status', (event) => {
       setConnected(event.status === 'connected');
@@ -159,7 +212,7 @@ export default function App() {
       indexeddbProvider.destroy();
       ydoc.destroy();
     };
-  }, [boardId, userName, syncPort]);
+  }, [boardId, userName, hasJoined]);
 
   const addBatchObjects = (items) => {
     ydocRef.current?.transact(() => {
@@ -170,82 +223,6 @@ export default function App() {
         yObjectsRef.current?.set(id, yObj);
       });
     }, userIdRef.current);
-  };
-
-  const handleStageClick = (e) => {
-    if (e.target === e.target.getStage()) {
-      setSelectedId(null);
-    }
-    if (tool === 'select') return;
-
-    const stage = e.target.getStage();
-    const pointer = stage.getPointerPosition();
-    const x = (pointer.x - stagePos.x) / stageScale;
-    const y = (pointer.y - stagePos.y) / stageScale;
-
-    const id = crypto.randomUUID();
-    const defaults = {
-      sticky: { w: 180, h: 180, text: 'Double-click to edit', fill: '#fef08a' },
-      rect: { w: 180, h: 120, text: 'Box', fill: '#bfdbfe' },
-      ellipse: { w: 150, h: 150, text: 'Node', fill: '#bbf7d0' },
-      text: { w: 200, h: 40, text: 'Text label', fill: 'transparent' },
-      connector: { w: 160, h: 0, text: '', fill: '#334155' },
-      frame: { w: 420, h: 320, text: 'Frame', fill: '#f8fafc' },
-    };
-
-    addBatchObjects([
-      {
-        id,
-        type: tool,
-        x,
-        y,
-        w: defaults[tool].w,
-        h: defaults[tool].h,
-        text: defaults[tool].text,
-        fill: defaults[tool].fill,
-      },
-    ]);
-
-    setTool('select');
-    setSelectedId(id);
-  };
-
-  const handleMouseMove = (e) => {
-    const now = Date.now();
-    if (now - lastCursorSentRef.current < 65) return;
-    lastCursorSentRef.current = now;
-
-    const stage = e.target.getStage();
-    const pointer = stage.getPointerPosition();
-    if (!pointer || !providerRef.current) return;
-    const x = (pointer.x - stagePos.x) / stageScale;
-    const y = (pointer.y - stagePos.y) / stageScale;
-    providerRef.current.awareness.setLocalStateField('user', {
-      name: userName,
-      color: userColorRef.current,
-      x,
-      y,
-    });
-  };
-
-  const handleWheel = (e) => {
-    e.evt.preventDefault();
-    const scaleBy = 1.08;
-    const stage = e.target.getStage();
-    const oldScale = stage.scaleX();
-    const pointer = stage.getPointerPosition();
-
-    const mousePointTo = {
-      x: (pointer.x - stage.x()) / oldScale,
-      y: (pointer.y - stage.y()) / oldScale,
-    };
-
-    const newScale = e.evt.deltaY < 0 ? oldScale * scaleBy : oldScale / scaleBy;
-    setStageScale(newScale);
-    setStagePos({
-      x: pointer.x - mousePointTo.x * newScale,
-      y: pointer.y - mousePointTo.y * newScale,
-    });
   };
 
   const updateObjectField = (id, updates) => {
@@ -264,19 +241,249 @@ export default function App() {
     if (selectedId === id) setSelectedId(null);
   };
 
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      const tag = document.activeElement?.tagName;
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId && tag !== 'INPUT' && tag !== 'TEXTAREA') {
-        deleteObject(selectedId);
-      }
+  // Helper: Find nearby shape to snap connectors to
+  const findNearestShape = (px, py) => {
+    return objects.find(
+      (o) =>
+        ['rect', 'ellipse', 'sticky'].includes(o.type) &&
+        px >= o.x - 20 &&
+        px <= o.x + o.w + 20 &&
+        py >= o.y - 20 &&
+        py <= o.y + o.h + 20
+    );
+  };
+
+  // Drag-to-Draw & Pen Sketching handlers
+  const getCanvasCoords = (stage) => {
+    const pointer = stage.getPointerPosition();
+    return {
+      x: (pointer.x - stagePos.x) / stageScale,
+      y: (pointer.y - stagePos.y) / stageScale,
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedId]);
+  };
+
+  const handleMouseDown = (e) => {
+    if (spacePressed || tool === 'select') {
+      if (e.target === e.target.getStage()) setSelectedId(null);
+      return;
+    }
+
+    const stage = e.target.getStage();
+    const { x, y } = getCanvasCoords(stage);
+    isDrawingRef.current = true;
+
+    if (tool === 'sticky' || tool === 'text') {
+      const id = crypto.randomUUID();
+      const isSticky = tool === 'sticky';
+      addBatchObjects([
+        {
+          id,
+          type: tool,
+          x,
+          y,
+          w: isSticky ? 190 : 220,
+          h: isSticky ? 190 : 44,
+          text: isSticky ? '' : 'Type here...',
+          fill: isSticky ? '#fef08a' : 'transparent',
+        },
+      ]);
+      isDrawingRef.current = false;
+      setTool('select');
+      setSelectedId(id);
+      if (isSticky) {
+        setEditingObj({ id, type: 'sticky', x, y, w: 190, h: 190, text: '' });
+      }
+      return;
+    }
+
+    if (tool === 'pen') {
+      setDraftShape({
+        id: crypto.randomUUID(),
+        type: 'pen',
+        x: 0,
+        y: 0,
+        w: 100,
+        h: 100,
+        points: [x, y],
+        fill: '#1e293b',
+      });
+      return;
+    }
+
+    const startShape = tool === 'connector' ? findNearestShape(x, y) : null;
+    setDraftShape({
+      id: crypto.randomUUID(),
+      type: tool,
+      x: startShape ? startShape.x + startShape.w / 2 : x,
+      y: startShape ? startShape.y + startShape.h / 2 : y,
+      w: 1,
+      h: 1,
+      startId: startShape?.id || null,
+      text: tool === 'frame' ? 'Frame' : '',
+      fill:
+        tool === 'rect'
+          ? '#bfdbfe'
+          : tool === 'ellipse'
+          ? '#bbf7d0'
+          : tool === 'frame'
+          ? 'rgba(255,255,255,0.75)'
+          : '#334155',
+    });
+  };
+
+  const handleMouseMove = (e) => {
+    const stage = e.target.getStage();
+    const pointer = stage.getPointerPosition();
+    if (!pointer) return;
+
+    const x = (pointer.x - stagePos.x) / stageScale;
+    const y = (pointer.y - stagePos.y) / stageScale;
+
+    // Broadcast throttled cursor position
+    const now = Date.now();
+    if (providerRef.current && now - lastCursorSentRef.current >= 65) {
+      lastCursorSentRef.current = now;
+      providerRef.current.awareness.setLocalStateField('user', {
+        name: userName,
+        color: userColorRef.current,
+        x,
+        y,
+      });
+    }
+
+    if (!isDrawingRef.current || !draftShape) return;
+
+    if (draftShape.type === 'pen') {
+      setDraftShape((prev) => ({
+        ...prev,
+        points: [...prev.points, x, y],
+      }));
+    } else {
+      setDraftShape((prev) => ({
+        ...prev,
+        w: x - prev.x,
+        h: y - prev.y,
+      }));
+    }
+  };
+
+  const handleMouseUp = () => {
+    if (!isDrawingRef.current || !draftShape) return;
+    isDrawingRef.current = false;
+
+    if (draftShape.type === 'pen') {
+      if (draftShape.points.length >= 4) {
+        addBatchObjects([draftShape]);
+      }
+      setDraftShape(null);
+      return;
+    }
+
+    // Normalize negative width/height if dragged up/left (except connectors)
+    let finalObj = { ...draftShape };
+    if (finalObj.type !== 'connector') {
+      if (finalObj.w < 0) {
+        finalObj.x += finalObj.w;
+        finalObj.w = Math.abs(finalObj.w);
+      }
+      if (finalObj.h < 0) {
+        finalObj.y += finalObj.h;
+        finalObj.h = Math.abs(finalObj.h);
+      }
+      if (finalObj.w < 20 && finalObj.h < 20) {
+        finalObj.w = finalObj.type === 'frame' ? 420 : 170;
+        finalObj.h = finalObj.type === 'frame' ? 300 : 110;
+      }
+    } else {
+      const endX = finalObj.x + finalObj.w;
+      const endY = finalObj.y + finalObj.h;
+      const endShape = findNearestShape(endX, endY);
+      if (endShape && endShape.id !== finalObj.startId) {
+        finalObj.endId = endShape.id;
+        finalObj.w = endShape.x + endShape.w / 2 - finalObj.x;
+        finalObj.h = endShape.y + endShape.h / 2 - finalObj.y;
+      } else if (Math.abs(finalObj.w) < 15 && Math.abs(finalObj.h) < 15) {
+        finalObj.w = 160;
+        finalObj.h = 0;
+      }
+    }
+
+    addBatchObjects([finalObj]);
+    setSelectedId(finalObj.id);
+    setDraftShape(null);
+    setTool('select');
+  };
+
+  // Move shape + automatically stretch any connected arrows!
+  const handleShapeDragMove = (obj, newX, newY) => {
+    const dx = newX - obj.x;
+    const dy = newY - obj.y;
+
+    ydocRef.current?.transact(() => {
+      const yObj = yObjectsRef.current?.get(obj.id);
+      if (yObj) {
+        yObj.set('x', newX);
+        yObj.set('y', newY);
+      }
+      objects.forEach((other) => {
+        if (other.type === 'connector') {
+          const yConn = yObjectsRef.current?.get(other.id);
+          if (!yConn) return;
+          if (other.startId === obj.id) {
+            yConn.set('x', other.x + dx);
+            yConn.set('y', other.y + dy);
+            yConn.set('w', other.w - dx);
+            yConn.set('h', other.h - dy);
+          } else if (other.endId === obj.id) {
+            yConn.set('w', other.w + dx);
+            yConn.set('h', other.h + dy);
+          }
+        }
+      });
+    }, userIdRef.current);
+  };
+
+  const zoomTo = (nextScale) => {
+    const clamped = Math.min(3, Math.max(0.2, nextScale));
+    const center = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    const mousePointTo = {
+      x: (center.x - stagePos.x) / stageScale,
+      y: (center.y - stagePos.y) / stageScale,
+    };
+    setStageScale(clamped);
+    setStagePos({
+      x: center.x - mousePointTo.x * clamped,
+      y: center.y - mousePointTo.y * clamped,
+    });
+  };
+
+  const resetCamera = () => {
+    setStageScale(1);
+    setStagePos({ x: 0, y: 0 });
+  };
+
+  const handleWheel = (e) => {
+    e.evt.preventDefault();
+    const scaleBy = 1.08;
+    const stage = e.target.getStage();
+    const oldScale = stage.scaleX();
+    const pointer = stage.getPointerPosition();
+
+    const mousePointTo = {
+      x: (pointer.x - stage.x()) / oldScale,
+      y: (pointer.y - stage.y()) / oldScale,
+    };
+
+    const newScale = Math.min(3, Math.max(0.2, e.evt.deltaY < 0 ? oldScale * scaleBy : oldScale / scaleBy));
+    setStageScale(newScale);
+    setStagePos({
+      x: pointer.x - mousePointTo.x * newScale,
+      y: pointer.y - mousePointTo.y * newScale,
+    });
+  };
 
   const handleEditText = (obj) => {
-    if (obj.type === 'connector') return;
+    if (obj.type === 'connector' || obj.type === 'pen') return;
     setEditingObj({ ...obj });
   };
 
@@ -286,29 +493,27 @@ export default function App() {
     setEditingObj(null);
   };
 
-  // --- BONUS: VOICE TO STICKY NOTES ---
+  // Voice to Sticky Note (Bonus)
   const handleVoiceToSticky = () => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      const fallback = window.prompt('Speech API unavailable in this browser. Type your voice sticky note:');
+      const fallback = window.prompt('Type your voice sticky note:');
       if (fallback) {
-        addBatchObjects([{ type: 'sticky', x: 200, y: 200, w: 190, h: 190, text: `🎙️ ${fallback}`, fill: '#fed7aa' }]);
+        addBatchObjects([{ type: 'sticky', x: 220, y: 200, w: 190, h: 190, text: `🎙️ ${fallback}`, fill: '#fed7aa' }]);
       }
       return;
     }
-
     const recognition = new SpeechRecognition();
     recognition.lang = 'en-US';
     setListening(true);
-    setAiStatus('Listening... speak now');
-
+    setAiStatus('Listening...');
     recognition.onresult = (event) => {
       const transcript = event.results[0][0].transcript;
       addBatchObjects([
         {
           type: 'sticky',
-          x: 220 + Math.random() * 120,
-          y: 180 + Math.random() * 120,
+          x: (-stagePos.x + 260) / stageScale,
+          y: (-stagePos.y + 200) / stageScale,
           w: 190,
           h: 190,
           text: `🎙️ ${transcript}`,
@@ -318,43 +523,42 @@ export default function App() {
       setListening(false);
       setAiStatus('');
     };
-
     recognition.onerror = () => {
       setListening(false);
       setAiStatus('');
     };
-    recognition.onend = () => {
-      setListening(false);
-    };
+    recognition.onend = () => setListening(false);
     recognition.start();
   };
 
-  // --- G1: TEMPLATES (RETRO & USER JOURNEY) ---
+  // Templates (G1)
   const insertTemplate = (type) => {
+    const baseX = (-stagePos.x + 120) / stageScale;
+    const baseY = (-stagePos.y + 110) / stageScale;
     if (type === 'retro') {
       addBatchObjects([
-        { type: 'frame', x: 60, y: 100, w: 300, h: 420, text: '🟢 What Went Well', fill: '#f0fdf4' },
-        { type: 'sticky', x: 90, y: 150, w: 230, h: 130, text: 'Zero-conflict CRDT sync shipped!', fill: '#bbf7d0' },
-        { type: 'frame', x: 390, y: 100, w: 300, h: 420, text: '🟡 To Improve', fill: '#fefce8' },
-        { type: 'sticky', x: 420, y: 150, w: 230, h: 130, text: 'Add more load tests at 2,000 objects', fill: '#fef08a' },
-        { type: 'frame', x: 720, y: 100, w: 300, h: 420, text: '🔵 Action Items', fill: '#eff6ff' },
-        { type: 'sticky', x: 750, y: 150, w: 230, h: 130, text: 'Deploy multi-instance Redis cluster', fill: '#bfdbfe' },
+        { type: 'frame', x: baseX, y: baseY, w: 300, h: 420, text: '🟢 What Went Well', fill: '#f0fdf4' },
+        { type: 'sticky', x: baseX + 30, y: baseY + 50, w: 230, h: 130, text: 'Zero-conflict CRDT sync shipped!', fill: '#bbf7d0' },
+        { type: 'frame', x: baseX + 330, y: baseY, w: 300, h: 420, text: '🟡 To Improve', fill: '#fefce8' },
+        { type: 'sticky', x: baseX + 360, y: baseY + 50, w: 230, h: 130, text: 'Add more load tests at 2,000 objects', fill: '#fef08a' },
+        { type: 'frame', x: baseX + 660, y: baseY, w: 300, h: 420, text: '🔵 Action Items', fill: '#eff6ff' },
+        { type: 'sticky', x: baseX + 690, y: baseY + 50, w: 230, h: 130, text: 'Deploy multi-instance Redis cluster', fill: '#bfdbfe' },
       ]);
     } else if (type === 'journey') {
       addBatchObjects([
-        { type: 'frame', x: 60, y: 100, w: 960, h: 320, text: 'User Journey Map', fill: '#f8fafc' },
-        { type: 'rect', x: 90, y: 160, w: 180, h: 100, text: '1. Discover & Open Link', fill: '#bfdbfe' },
-        { type: 'connector', x: 275, y: 210, w: 60, h: 0, text: '', fill: '#334155' },
-        { type: 'rect', x: 340, y: 160, w: 180, h: 100, text: '2. Brainstorm Stickies', fill: '#fef08a' },
-        { type: 'connector', x: 525, y: 210, w: 60, h: 0, text: '', fill: '#334155' },
-        { type: 'rect', x: 590, y: 160, w: 180, h: 100, text: '3. AI Cluster & Diagram', fill: '#ddd6fe' },
-        { type: 'connector', x: 775, y: 210, w: 60, h: 0, text: '', fill: '#334155' },
-        { type: 'rect', x: 840, y: 160, w: 150, h: 100, text: '4. Export PDF', fill: '#bbf7d0' },
+        { type: 'frame', x: baseX, y: baseY, w: 960, h: 320, text: 'User Journey Map', fill: '#f8fafc' },
+        { type: 'rect', x: baseX + 30, y: baseY + 60, w: 180, h: 100, text: '1. Discover & Open Link', fill: '#bfdbfe' },
+        { type: 'connector', x: baseX + 215, y: baseY + 110, w: 60, h: 0, text: '', fill: '#334155' },
+        { type: 'rect', x: baseX + 280, y: baseY + 60, w: 180, h: 100, text: '2. Brainstorm Stickies', fill: '#fef08a' },
+        { type: 'connector', x: baseX + 465, y: baseY + 110, w: 60, h: 0, text: '', fill: '#334155' },
+        { type: 'rect', x: baseX + 530, y: baseY + 60, w: 180, h: 100, text: '3. AI Cluster & Diagram', fill: '#ddd6fe' },
+        { type: 'connector', x: baseX + 715, y: baseY + 110, w: 60, h: 0, text: '', fill: '#334155' },
+        { type: 'rect', x: baseX + 780, y: baseY + 60, w: 150, h: 100, text: '4. Export PDF', fill: '#bbf7d0' },
       ]);
     }
   };
 
-  // --- G1: EXPORT TO PNG, SVG, AND PDF ---
+  // Export PNG, SVG, PDF (G1)
   const exportBoard = (format) => {
     if (format === 'png' && stageRef.current) {
       const uri = stageRef.current.toDataURL({ pixelRatio: 2 });
@@ -391,7 +595,7 @@ export default function App() {
   };
 
   const createNewBoard = async () => {
-    const res = await fetch('http://localhost:4000/api/boards', {
+    const res = await fetch(`${API_BASE}/api/boards`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Team Whiteboard' }),
@@ -403,12 +607,12 @@ export default function App() {
   const copyShareLink = () => {
     const url = `${window.location.origin}/?board=${boardId}`;
     navigator.clipboard.writeText(url);
-    alert(`Share link copied!\n${url}`);
+    alert(`Invite link copied!\n${url}`);
   };
 
   const openHistory = async () => {
     setShowHistory(true);
-    const res = await fetch(`http://localhost:4000/api/boards/${boardId}/snapshots`);
+    const res = await fetch(`${API_BASE}/api/boards/${boardId}/snapshots`);
     const data = await res.json();
     setSnapshots(data.snapshots || []);
   };
@@ -416,7 +620,7 @@ export default function App() {
   const saveCheckpoint = async () => {
     const label = window.prompt('Checkpoint name:', `Checkpoint ${new Date().toLocaleTimeString()}`);
     if (!label) return;
-    await fetch(`http://localhost:4000/api/boards/${boardId}/snapshots`, {
+    await fetch(`${API_BASE}/api/boards/${boardId}/snapshots`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ label }),
@@ -425,7 +629,7 @@ export default function App() {
   };
 
   const restoreSnapshot = async (snapshotId) => {
-    await fetch(`http://localhost:4000/api/boards/${boardId}/snapshots/${snapshotId}/restore`, {
+    await fetch(`${API_BASE}/api/boards/${boardId}/snapshots/${snapshotId}/restore`, {
       method: 'POST',
     });
     setShowHistory(false);
@@ -438,7 +642,7 @@ export default function App() {
       if (!prompt) return;
     }
 
-    setAiStatus('Starting AI...');
+    setAiStatus('AI thinking...');
     try {
       const res = await fetch(`${API_BASE}/api/boards/${boardId}/ai`, {
         method: 'POST',
@@ -456,7 +660,7 @@ export default function App() {
       const interval = setInterval(async () => {
         const statusRes = await fetch(`${API_BASE}/api/boards/${boardId}/ai/jobs/${jobId}`);
         const job = await statusRes.json();
-        setAiStatus(`AI: ${job.progress}`);
+        setAiStatus(job.progress);
         if (job.status === 'done' || job.status === 'error') {
           clearInterval(interval);
           if (action === 'critique' && objects.length > 0) {
@@ -467,9 +671,8 @@ export default function App() {
         }
       }, 400);
     } catch (err) {
-      console.error('runAI failed:', err);
       setAiStatus(`AI error: ${err.message}`);
-      setTimeout(() => setAiStatus(''), 4000);
+      setTimeout(() => setAiStatus(''), 3500);
     }
   };
 
@@ -487,29 +690,14 @@ export default function App() {
     setCommentInput('');
   };
 
-  const visibleObjects = objects.filter((obj) => {
-    const viewLeft = -stagePos.x / stageScale - 200;
-    const viewTop = -stagePos.y / stageScale - 200;
-    const viewRight = viewLeft + window.innerWidth / stageScale + 400;
-    const viewBottom = viewTop + window.innerHeight / stageScale + 400;
-    return (
-      obj.x + (obj.w || 200) >= viewLeft &&
-      obj.x <= viewRight &&
-      obj.y + (obj.h || 200) >= viewTop &&
-      obj.y <= viewBottom
-    );
-  });
-  // FIRST PAGE: Clean Lobby for Name, Workspace & Board Selection (M1)
+  // FIRST PAGE: Miro-style Clean Lobby
   if (!hasJoined) {
-    const handleEnterBoard = async (e) => {
+    const handleEnterBoard = (e) => {
       e.preventDefault();
       const cleanName = userName.trim() || `Guest-${Math.floor(Math.random() * 900 + 100)}`;
       setUserName(cleanName);
       localStorage.setItem('mirro_user_name', cleanName);
-
-      // Update URL cleanly without page reload so Share links work immediately
-      const nextUrl = `${window.location.pathname}?board=${encodeURIComponent(boardInput)}`;
-      window.history.replaceState({}, '', nextUrl);
+      window.history.replaceState({}, '', `${window.location.pathname}?board=${encodeURIComponent(boardId)}`);
       setHasJoined(true);
     };
 
@@ -517,7 +705,6 @@ export default function App() {
       const cleanName = userName.trim() || `Guest-${Math.floor(Math.random() * 900 + 100)}`;
       setUserName(cleanName);
       localStorage.setItem('mirro_user_name', cleanName);
-
       const res = await fetch(`${API_BASE}/api/boards`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -528,26 +715,29 @@ export default function App() {
     };
 
     return (
-      <div style={{ width: '100vw', height: '100vh', background: 'linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>
-        <form onSubmit={handleEnterBoard} style={{ background: 'white', padding: 32, borderRadius: 16, boxShadow: '0 10px 30px rgba(0,0,0,0.08)', width: 400, display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div>
-            <h1 style={{ fontSize: 24, margin: 0, color: '#0f172a' }}>Welcome to Mirro</h1>
-            <p style={{ fontSize: 13, color: '#64748b', marginTop: 4 }}>Realtime collaborative whiteboard & AI facilitator</p>
+      <div style={{ width: '100vw', height: '100vh', background: '#f8fafc', backgroundImage: 'radial-gradient(#cbd5e1 1.2px, transparent 1.2px)', backgroundSize: '24px 24px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'Inter, system-ui, sans-serif' }}>
+        <form onSubmit={handleEnterBoard} style={{ background: 'white', padding: 36, borderRadius: 16, boxShadow: '0 12px 32px rgba(15,23,42,0.08)', border: '1px solid #e2e8f0', width: 420, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ width: 36, height: 36, borderRadius: 10, background: '#ffd02f', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: 18, color: '#050038' }}>M</div>
+            <div>
+              <h1 style={{ fontSize: 22, margin: 0, color: '#050038' }}>Mirro</h1>
+              <p style={{ fontSize: 13, color: '#64748b', margin: 0 }}>Collaborative visual workspace</p>
+            </div>
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: 12, fontWeight: 'bold', color: '#334155', marginBottom: 4 }}>Your Display Name</label>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#334155', marginBottom: 6 }}>Your Name</label>
             <input
               required
               value={userName}
               onChange={(e) => setUserName(e.target.value)}
-              placeholder="e.g., Shruti"
+              placeholder="Enter your display name"
               style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14 }}
             />
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: 12, fontWeight: 'bold', color: '#334155', marginBottom: 4 }}>Workspace</label>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#334155', marginBottom: 6 }}>Workspace</label>
             <select
               value={workspaceName}
               onChange={(e) => setWorkspaceName(e.target.value)}
@@ -555,24 +745,24 @@ export default function App() {
             >
               <option value="Product & Engineering">Product & Engineering</option>
               <option value="Design & Retros">Design & Retros</option>
-              <option value="Architecture Reviews">Architecture Reviews</option>
+              <option value="System Architecture">System Architecture</option>
             </select>
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: 12, fontWeight: 'bold', color: '#334155', marginBottom: 4 }}>Board ID (or paste invite ID)</label>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#334155', marginBottom: 6 }}>Board ID</label>
             <input
-              value={boardInput}
-              onChange={(e) => setBoardInput(e.target.value)}
+              value={boardId}
+              onChange={(e) => setBoardId(e.target.value)}
               style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13, color: '#475569' }}
             />
           </div>
 
-          <button type="submit" style={{ padding: '12px', borderRadius: 8, border: 'none', background: '#2563eb', color: 'white', fontWeight: 'bold', fontSize: 14, cursor: 'pointer' }}>
-            Join Board →
+          <button type="submit" style={{ padding: '12px', borderRadius: 8, border: 'none', background: '#4262ff', color: 'white', fontWeight: 600, fontSize: 14, cursor: 'pointer' }}>
+            Enter Board
           </button>
 
-          <button type="button" onClick={handleCreateFreshBoard} style={{ padding: '10px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#f8fafc', color: '#334155', fontWeight: 'bold', fontSize: 13, cursor: 'pointer' }}>
+          <button type="button" onClick={handleCreateFreshBoard} style={{ padding: '10px', borderRadius: 8, border: '1px solid #cbd5e1', background: 'white', color: '#050038', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}>
             + Create New Blank Board
           </button>
         </form>
@@ -580,150 +770,117 @@ export default function App() {
     );
   }
 
+  // Viewport Culling for smooth 60FPS at 2,000+ objects
+  const visibleObjects = objects.filter((obj) => {
+    const viewLeft = -stagePos.x / stageScale - 250;
+    const viewTop = -stagePos.y / stageScale - 250;
+    const viewRight = viewLeft + window.innerWidth / stageScale + 500;
+    const viewBottom = viewTop + window.innerHeight / stageScale + 500;
+    return (
+      obj.x + Math.abs(obj.w || 250) >= viewLeft &&
+      obj.x - Math.abs(obj.w || 250) <= viewRight &&
+      obj.y + Math.abs(obj.h || 250) >= viewTop &&
+      obj.y - Math.abs(obj.h || 250) <= viewBottom
+    );
+  });
+
+  const gridSpacing = 28 * stageScale;
+
   return (
-    <div style={{ width: '100vw', height: '100vh', overflow: 'hidden', background: '#f1f5f9', fontFamily: 'sans-serif' }}>
-      {/* Top Bar */}
-      <div style={{ position: 'fixed', top: 12, left: 16, right: 16, zIndex: 20, display: 'flex', justifyContent: 'space-between', pointerEvents: 'none', gap: 6, flexWrap: 'wrap' }}>
-        <div style={{ background: 'white', padding: '6px 10px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
-          <strong>Mirro</strong>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 12, color: connected ? '#16a34a' : '#dc2626' }}>
-            {connected ? <Wifi size={14} /> : <WifiOff size={14} />}
-          </span>
-          <button onClick={createNewBoard} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11, display: 'flex', alignItems: 'center', gap: 3 }}>
-            <Plus size={12} /> New
-          </button>
-          <button onClick={copyShareLink} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11, display: 'flex', alignItems: 'center', gap: 3 }}>
-            <Share2 size={12} /> Share
-          </button>
-          <button onClick={openHistory} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11, display: 'flex', alignItems: 'center', gap: 3 }}>
-            <History size={12} /> History
-          </button>
-        </div>
-
-        {/* AI Facilitator Bar (including +30 Bonus Critique) */}
-        <div style={{ background: 'white', padding: '6px 10px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 5 }}>
-          <Sparkles size={15} color="#7c3aed" />
-          <button onClick={() => runAI('cluster')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            Cluster
-          </button>
-          <button onClick={() => runAI('diagram')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            Text→Diagram
-          </button>
-          <button onClick={() => runAI('summarize')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            Summarize
-          </button>
-          <button onClick={() => runAI('critique')} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #ddd6fe', background: '#f5f3ff', color: '#6d28d9', cursor: 'pointer', fontSize: 11, fontWeight: 'bold' }}>
-            Critique Design
-          </button>
-          {aiStatus && <span style={{ fontSize: 11, color: '#7c3aed', fontWeight: 'bold' }}>{aiStatus}</span>}
-        </div>
-
-        {/* G1: Templates & Export + User Badge */}
-        <div style={{ background: 'white', padding: '6px 10px', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)', pointerEvents: 'auto', fontSize: 12, display: 'flex', alignItems: 'center', gap: 5 }}>
-          <LayoutTemplate size={14} color="#475569" />
-          <button onClick={() => insertTemplate('retro')} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            Retro
-          </button>
-          <button onClick={() => insertTemplate('journey')} style={{ padding: '4px 7px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            Journey
-          </button>
-          <Download size={14} color="#475569" style={{ marginLeft: 4 }} />
-          <button onClick={() => exportBoard('png')} style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            PNG
-          </button>
-          <button onClick={() => exportBoard('svg')} style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            SVG
-          </button>
-          <button onClick={() => exportBoard('pdf')} style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 11 }}>
-            PDF
-          </button>
-          <strong style={{ color: userColorRef.current, marginLeft: 4 }}>{userName}</strong>
-          {notifications.length > 0 && (
-            <span title={notifications.join('\n')} style={{ display: 'flex', alignItems: 'center', gap: 3, background: '#fef2f2', color: '#dc2626', padding: '2px 6px', borderRadius: 12, fontSize: 11, fontWeight: 'bold' }}>
-              <Bell size={12} /> {notifications.length}
-            </span>
-          )}
-        </div>
+    <div
+      style={{
+        width: '100vw',
+        height: '100vh',
+        overflow: 'hidden',
+        backgroundColor: '#f8fafc',
+        backgroundImage: 'radial-gradient(#cbd5e1 1.25px, transparent 1.25px)',
+        backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
+        backgroundPosition: `${stagePos.x}px ${stagePos.y}px`,
+        fontFamily: 'Inter, system-ui, sans-serif',
+        cursor: spacePressed ? 'grab' : tool === 'select' ? 'default' : 'crosshair',
+      }}
+    >
+      {/* TOP LEFT: Miro Brand & Board Header */}
+      <div style={{ position: 'fixed', top: 14, left: 16, zIndex: 20, background: 'white', padding: '7px 14px', borderRadius: 10, boxShadow: '0 2px 10px rgba(5,0,56,0.08)', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ width: 26, height: 26, borderRadius: 6, background: '#ffd02f', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: 14, color: '#050038' }}>M</div>
+        <strong style={{ color: '#050038', fontSize: 14 }}>Mirro</strong>
+        <span style={{ color: '#cbd5e1' }}>|</span>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: connected ? '#16a34a' : '#dc2626', fontWeight: 500 }}>
+          {connected ? <Wifi size={14} /> : <WifiOff size={14} />}
+          {connected ? 'Synced' : 'Offline'}
+        </span>
+        <button onClick={createNewBoard} title="New Board" style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
+          <Plus size={13} /> New
+        </button>
+        <button onClick={openHistory} title="Version History" style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e2e8f0', background: '#f8fafc', cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
+          <History size={13} /> History
+        </button>
       </div>
 
-      {/* Version History Modal */}
-      {showHistory && (
-        <div style={{ position: 'fixed', top: 64, left: 16, width: 300, background: 'white', borderRadius: 12, boxShadow: '0 4px 16px rgba(0,0,0,0.15)', padding: 14, zIndex: 30 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <strong style={{ fontSize: 14 }}>Version History</strong>
-            <button onClick={() => setShowHistory(false)} style={{ border: 'none', background: 'transparent', cursor: 'pointer' }}>✕</button>
-          </div>
-          <button onClick={saveCheckpoint} style={{ width: '100%', padding: '7px', borderRadius: 6, border: 'none', background: '#2563eb', color: 'white', fontSize: 12, cursor: 'pointer', marginBottom: 10 }}>
-            + Save Snapshot Now
-          </button>
-          <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {snapshots.map((s) => (
-              <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f8fafc', padding: 8, borderRadius: 6, fontSize: 12 }}>
-                <div>
-                  <div style={{ fontWeight: 'bold' }}>{s.label}</div>
-                  <div style={{ color: '#64748b', fontSize: 11 }}>{new Date(s.created_at).toLocaleTimeString()}</div>
-                </div>
-                <button onClick={() => restoreSnapshot(s.id)} style={{ padding: '4px 8px', borderRadius: 4, border: '1px solid #cbd5e1', background: 'white', cursor: 'pointer', fontSize: 11 }}>
-                  Restore
-                </button>
-              </div>
-            ))}
-            {snapshots.length === 0 && <div style={{ color: '#94a3b8', fontSize: 12 }}>No snapshots saved yet.</div>}
-          </div>
+      {/* TOP CENTER: AI Facilitator Pill */}
+      <div style={{ position: 'fixed', top: 14, left: '50%', transform: 'translateX(-50%)', zIndex: 20, background: 'white', padding: '6px 12px', borderRadius: 10, boxShadow: '0 2px 10px rgba(5,0,56,0.08)', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 6 }}>
+        <Sparkles size={15} color="#6d28d9" />
+        <button onClick={() => runAI('cluster')} style={{ padding: '5px 9px', borderRadius: 6, border: 'none', background: '#f5f3ff', color: '#5b21b6', cursor: 'pointer', fontSize: 12, fontWeight: 500 }}>
+          Cluster Stickies
+        </button>
+        <button onClick={() => runAI('diagram')} style={{ padding: '5px 9px', borderRadius: 6, border: 'none', background: '#f5f3ff', color: '#5b21b6', cursor: 'pointer', fontSize: 12, fontWeight: 500 }}>
+          Text → Diagram
+        </button>
+        <button onClick={() => runAI('summarize')} style={{ padding: '5px 9px', borderRadius: 6, border: 'none', background: '#f5f3ff', color: '#5b21b6', cursor: 'pointer', fontSize: 12, fontWeight: 500 }}>
+          Summarize
+        </button>
+        <button onClick={() => runAI('critique')} style={{ padding: '5px 9px', borderRadius: 6, border: '1px solid #ddd6fe', background: '#ede9fe', color: '#4c1d95', cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
+          Critique Design
+        </button>
+        {aiStatus && <span style={{ fontSize: 12, color: '#6d28d9', fontWeight: 600, marginLeft: 4 }}>{aiStatus}</span>}
+      </div>
+
+      {/* TOP RIGHT: Share, Export & Avatars */}
+      <div style={{ position: 'fixed', top: 14, right: 16, zIndex: 20, background: 'white', padding: '6px 12px', borderRadius: 10, boxShadow: '0 2px 10px rgba(5,0,56,0.08)', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <Download size={14} color="#64748b" />
+          <button onClick={() => exportBoard('png')} style={{ padding: '4px 6px', borderRadius: 5, border: '1px solid #e2e8f0', background: 'white', cursor: 'pointer', fontSize: 11 }}>PNG</button>
+          <button onClick={() => exportBoard('svg')} style={{ padding: '4px 6px', borderRadius: 5, border: '1px solid #e2e8f0', background: 'white', cursor: 'pointer', fontSize: 11 }}>SVG</button>
+          <button onClick={() => exportBoard('pdf')} style={{ padding: '4px 6px', borderRadius: 5, border: '1px solid #e2e8f0', background: 'white', cursor: 'pointer', fontSize: 11 }}>PDF</button>
         </div>
-      )}
 
-      {/* Comments Sidebar */}
-      {selectedId && (
-        <div style={{ position: 'fixed', top: 64, right: 16, width: 280, background: 'white', borderRadius: 12, boxShadow: '0 4px 16px rgba(0,0,0,0.12)', padding: 14, zIndex: 20 }}>
-          {/* Color Picker + Delete Controls */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, paddingBottom: 10, borderBottom: '1px solid #e2e8f0' }}>
-            <div style={{ display: 'flex', gap: 5 }}>
-              {['#fef08a', '#bfdbfe', '#bbf7d0', '#fbcfe8', '#ddd6fe', '#fed7aa', '#fca5a5'].map((c) => (
-                <button
-                  key={c}
-                  onClick={() => updateObjectField(selectedId, { fill: c })}
-                  title="Change color"
-                  style={{ width: 20, height: 20, borderRadius: '50%', background: c, border: '1px solid #94a3b8', cursor: 'pointer' }}
-                />
-              ))}
-            </div>
-            <button
-              onClick={() => deleteObject(selectedId)}
-              style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: '#fee2e2', color: '#dc2626', fontSize: 11, fontWeight: 'bold', cursor: 'pointer' }}
-            >
-              Delete
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'bold', fontSize: 14, marginBottom: 10 }}>
-            <MessageSquare size={16} /> Comments & AI Critique
-          </div>
-
-          <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 6 }}>
-            <input
-              value={commentInput}
-              onChange={(e) => setCommentInput(e.target.value)}
-              placeholder="Write a comment..."
-              style={{ flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
-            />
-            <button type="submit" style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#2563eb', color: 'white', fontSize: 12, cursor: 'pointer' }}>
-              Post
-            </button>
-          </form>
+        {/* Avatar Badge */}
+        <div
+          onClick={() => {
+            const next = window.prompt('Change display name:', userName);
+            if (next && next.trim()) {
+              setUserName(next.trim());
+              localStorage.setItem('mirro_user_name', next.trim());
+            }
+          }}
+          title="Click to rename"
+          style={{ width: 28, height: 28, borderRadius: '50%', background: userColorRef.current, color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+        >
+          {userName.slice(0, 2).toUpperCase()}
         </div>
-      )}
 
-      {/* Bottom Floating Toolbar */}
-      <div style={{ position: 'fixed', bottom: 20, left: '50%', transform: 'translateX(-50%)', zIndex: 20, background: 'white', padding: '8px 12px', borderRadius: 14, boxShadow: '0 4px 16px rgba(0,0,0,0.12)', display: 'flex', gap: 6 }}>
+        {notifications.length > 0 && (
+          <span title={notifications.join('\n')} style={{ display: 'flex', alignItems: 'center', gap: 3, background: '#fef2f2', color: '#dc2626', padding: '3px 8px', borderRadius: 12, fontSize: 11, fontWeight: 700 }}>
+            <Bell size={12} /> {notifications.length}
+          </span>
+        )}
+
+        <button onClick={copyShareLink} style={{ padding: '6px 12px', borderRadius: 8, border: 'none', background: '#4262ff', color: 'white', cursor: 'pointer', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
+          <Share2 size={13} /> Share
+        </button>
+      </div>
+
+      {/* LEFT VERTICAL TOOL DOCK */}
+      <div style={{ position: 'fixed', left: 16, top: '50%', transform: 'translateY(-50%)', zIndex: 20, background: 'white', padding: '10px 8px', borderRadius: 14, boxShadow: '0 4px 20px rgba(5,0,56,0.1)', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {[
-          { id: 'select', icon: MousePointer2, label: 'Select / Pan' },
-          { id: 'sticky', icon: StickyNote, label: 'Sticky Note' },
-          { id: 'rect', icon: Square, label: 'Rectangle' },
-          { id: 'ellipse', icon: CircleIcon, label: 'Circle' },
-          { id: 'text', icon: Type, label: 'Text' },
-          { id: 'connector', icon: ArrowRight, label: 'Arrow' },
-          { id: 'frame', icon: Frame, label: 'Frame' },
+          { id: 'select', icon: MousePointer2, label: 'Select / Pan (V or Space+Drag)' },
+          { id: 'sticky', icon: StickyNote, label: 'Sticky Note (S)' },
+          { id: 'rect', icon: Square, label: 'Rectangle — Drag to draw (R)' },
+          { id: 'ellipse', icon: CircleIcon, label: 'Circle — Drag to draw (O)' },
+          { id: 'text', icon: Type, label: 'Text (T)' },
+          { id: 'connector', icon: ArrowRight, label: 'Smart Connector — Drag between shapes (A)' },
+          { id: 'pen', icon: Pencil, label: 'Freehand Pen (P)' },
+          { id: 'frame', icon: Frame, label: 'Frame — Drag to draw (F)' },
         ].map((item) => {
           const Icon = item.icon;
           const active = tool === item.id;
@@ -733,44 +890,151 @@ export default function App() {
               onClick={() => setTool(item.id)}
               title={item.label}
               style={{
-                padding: '8px 10px',
-                borderRadius: 8,
+                padding: '9px',
+                borderRadius: 9,
                 border: 'none',
                 cursor: 'pointer',
-                background: active ? '#2563eb' : 'transparent',
+                background: active ? '#4262ff' : 'transparent',
                 color: active ? 'white' : '#334155',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
               }}
             >
-              <Icon size={18} />
+              <Icon size={19} />
             </button>
           );
         })}
 
-        <div style={{ width: 1, background: '#e2e8f0', margin: '0 4px' }} />
+        <div style={{ height: 1, background: '#e2e8f0', margin: '2px 0' }} />
 
-        {/* Bonus: Voice to Sticky Note */}
         <button
           onClick={handleVoiceToSticky}
           title="Voice to Sticky Note"
           style={{
-            padding: '8px 10px',
-            borderRadius: 8,
+            padding: '9px',
+            borderRadius: 9,
             border: 'none',
             cursor: 'pointer',
             background: listening ? '#dc2626' : '#fef3c7',
             color: listening ? 'white' : '#b45309',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
           }}
         >
-          <Mic size={18} />
+          <Mic size={19} />
         </button>
 
-        <button onClick={() => undoManagerRef.current?.undo()} title="Undo (Your edits & AI)" style={{ padding: '8px 10px', border: 'none', background: 'transparent', cursor: 'pointer' }}>
-          <Undo2 size={18} />
-        </button>
-        <button onClick={() => undoManagerRef.current?.redo()} title="Redo" style={{ padding: '8px 10px', border: 'none', background: 'transparent', cursor: 'pointer' }}>
-          <Redo2 size={18} />
+        <button
+          onClick={() => insertTemplate('retro')}
+          title="Insert Sprint Retro Template"
+          style={{ padding: '9px', borderRadius: 9, border: 'none', background: 'transparent', color: '#334155', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <LayoutTemplate size={19} />
         </button>
       </div>
+
+      {/* BOTTOM RIGHT: Zoom & Undo/Redo Controls */}
+      <div style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 20, background: 'white', padding: '6px 10px', borderRadius: 12, boxShadow: '0 4px 16px rgba(5,0,56,0.1)', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 6 }}>
+        <button onClick={() => undoManagerRef.current?.undo()} title="Undo (Ctrl+Z)" style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#334155' }}>
+          <Undo2 size={17} />
+        </button>
+        <button onClick={() => undoManagerRef.current?.redo()} title="Redo (Ctrl+Shift+Z)" style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#334155' }}>
+          <Redo2 size={17} />
+        </button>
+        <div style={{ width: 1, height: 18, background: '#e2e8f0' }} />
+        <button onClick={() => zoomTo(stageScale / 1.2)} title="Zoom Out" style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#334155' }}>
+          <ZoomOut size={17} />
+        </button>
+        <span onClick={resetCamera} title="Reset Zoom" style={{ fontSize: 12, fontWeight: 600, color: '#334155', minWidth: 42, textAlign: 'center', cursor: 'pointer' }}>
+          {Math.round(stageScale * 100)}%
+        </span>
+        <button onClick={() => zoomTo(stageScale * 1.2)} title="Zoom In" style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#334155' }}>
+          <ZoomIn size={17} />
+        </button>
+        <button onClick={resetCamera} title="Fit / Reset View" style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#334155' }}>
+          <Maximize2 size={16} />
+        </button>
+      </div>
+
+      {/* Version History Modal */}
+      {showHistory && (
+        <div style={{ position: 'fixed', top: 62, left: 72, width: 300, background: 'white', borderRadius: 12, boxShadow: '0 8px 24px rgba(5,0,56,0.14)', border: '1px solid #e2e8f0', padding: 14, zIndex: 30 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <strong style={{ fontSize: 14, color: '#050038' }}>Version History</strong>
+            <button onClick={() => setShowHistory(false)} style={{ border: 'none', background: 'transparent', cursor: 'pointer' }}>✕</button>
+          </div>
+          <button onClick={saveCheckpoint} style={{ width: '100%', padding: '8px', borderRadius: 8, border: 'none', background: '#4262ff', color: 'white', fontSize: 12, fontWeight: 600, cursor: 'pointer', marginBottom: 10 }}>
+            + Save Snapshot Now
+          </button>
+          <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {snapshots.map((s) => (
+              <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>{s.label}</div>
+                  <div style={{ color: '#64748b', fontSize: 11 }}>{new Date(s.created_at).toLocaleTimeString()}</div>
+                </div>
+                <button onClick={() => restoreSnapshot(s.id)} style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #cbd5e1', background: 'white', cursor: 'pointer', fontSize: 11 }}>
+                  Restore
+                </button>
+              </div>
+            ))}
+            {snapshots.length === 0 && <div style={{ color: '#94a3b8', fontSize: 12 }}>No snapshots saved yet.</div>}
+          </div>
+        </div>
+      )}
+
+      {/* Selected Object Floating Palette & Comments Sidebar */}
+      {selectedId && (
+        <div style={{ position: 'fixed', top: 62, right: 16, width: 280, background: 'white', borderRadius: 12, boxShadow: '0 8px 24px rgba(5,0,56,0.14)', border: '1px solid #e2e8f0', padding: 14, zIndex: 25 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, paddingBottom: 10, borderBottom: '1px solid #e2e8f0' }}>
+            <div style={{ display: 'flex', gap: 5 }}>
+              {['#fef08a', '#bfdbfe', '#bbf7d0', '#fbcfe8', '#ddd6fe', '#fed7aa', '#fca5a5'].map((c) => (
+                <button
+                  key={c}
+                  onClick={() => updateObjectField(selectedId, { fill: c })}
+                  title="Change Color"
+                  style={{ width: 20, height: 20, borderRadius: '50%', background: c, border: '1px solid #94a3b8', cursor: 'pointer' }}
+                />
+              ))}
+            </div>
+            <button
+              onClick={() => deleteObject(selectedId)}
+              title="Delete (Del)"
+              style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: '#fee2e2', color: '#dc2626', fontSize: 11, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3 }}
+            >
+              <Trash2 size={12} /> Delete
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13, color: '#050038', marginBottom: 8 }}>
+            <MessageSquare size={15} /> Comments & AI Critique
+          </div>
+          <div style={{ maxHeight: 190, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
+            {(commentsMap[selectedId] || []).map((c) => (
+              <div key={c.id} style={{ background: c.author === 'AI System Architect' ? '#f5f3ff' : '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
+                <strong>{c.author}</strong> <span style={{ color: '#94a3b8' }}>{c.time}</span>
+                <div style={{ marginTop: 2 }}>{c.text}</div>
+              </div>
+            ))}
+            {(commentsMap[selectedId] || []).length === 0 && (
+              <div style={{ color: '#94a3b8', fontSize: 12 }}>No comments yet. Mention teammates with @Name.</div>
+            )}
+          </div>
+          <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 6 }}>
+            <input
+              value={commentInput}
+              onChange={(e) => setCommentInput(e.target.value)}
+              placeholder="Write a comment..."
+              style={{ flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+            />
+            <button type="submit" style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#4262ff', color: 'white', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+              Post
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Inline On-Canvas Text Editor */}
       {editingObj && (
@@ -793,25 +1057,26 @@ export default function App() {
             width: Math.max(130, (editingObj.w - 16) * stageScale),
             height: editingObj.type === 'frame' ? 30 : Math.max(70, (editingObj.h - 16) * stageScale),
             fontSize: `${16 * stageScale}px`,
-            fontFamily: 'sans-serif',
-            background: 'rgba(255, 255, 255, 0.95)',
-            color: '#0f172a',
-            border: '2px solid #2563eb',
-            borderRadius: 6,
+            fontFamily: 'Inter, system-ui, sans-serif',
+            background: 'rgba(255, 255, 255, 0.96)',
+            color: '#050038',
+            border: '2px solid #4262ff',
+            borderRadius: 8,
             padding: 8,
             resize: 'none',
             outline: 'none',
             zIndex: 40,
-            boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
+            boxShadow: '0 6px 16px rgba(5,0,56,0.15)',
           }}
         />
       )}
 
+      {/* Infinite Pan & Zoom Canvas */}
       <Stage
         ref={stageRef}
         width={window.innerWidth}
         height={window.innerHeight}
-        draggable={tool === 'select'}
+        draggable={tool === 'select' || spacePressed}
         scaleX={stageScale}
         scaleY={stageScale}
         x={stagePos.x}
@@ -827,10 +1092,10 @@ export default function App() {
           }
         }}
         onWheel={handleWheel}
-        onClick={handleStageClick}
+        onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
       >
-
         <Layer>
           {visibleObjects.map((obj) => (
             <Group
@@ -840,14 +1105,21 @@ export default function App() {
               }}
               x={obj.x}
               y={obj.y}
-              draggable
+              draggable={tool === 'select' && !spacePressed}
               onClick={(e) => {
                 e.cancelBubble = true;
                 setSelectedId(obj.id);
               }}
               onDblClick={() => handleEditText(obj)}
+              onDragMove={(e) => {
+                if (obj.type !== 'connector' && obj.type !== 'pen') {
+                  handleShapeDragMove(obj, e.target.x(), e.target.y());
+                }
+              }}
               onDragEnd={(e) => {
-                updateObjectField(obj.id, { x: e.target.x(), y: e.target.y() });
+                if (obj.type === 'connector' || obj.type === 'pen') {
+                  updateObjectField(obj.id, { x: e.target.x(), y: e.target.y() });
+                }
               }}
               onTransformEnd={(e) => {
                 const node = e.target;
@@ -864,40 +1136,155 @@ export default function App() {
               }}
             >
               {obj.type === 'sticky' && (
-                <Rect width={obj.w} height={obj.h} fill={obj.fill || '#fef08a'} cornerRadius={6} shadowBlur={6} shadowOpacity={0.15} />
+                <Rect
+                  width={obj.w}
+                  height={obj.h}
+                  fill={obj.fill || '#fef08a'}
+                  cornerRadius={4}
+                  shadowColor="#050038"
+                  shadowBlur={12}
+                  shadowOffsetY={4}
+                  shadowOpacity={0.14}
+                />
               )}
               {obj.type === 'rect' && (
-                <Rect width={obj.w} height={obj.h} fill={obj.fill || '#bfdbfe'} cornerRadius={8} stroke="#64748b" strokeWidth={2} />
+                <Rect
+                  width={obj.w}
+                  height={obj.h}
+                  fill={obj.fill || '#bfdbfe'}
+                  cornerRadius={8}
+                  stroke="#475569"
+                  strokeWidth={1.5}
+                />
               )}
               {obj.type === 'frame' && (
-                <Rect width={obj.w} height={obj.h} fill="rgba(255,255,255,0.6)" cornerRadius={10} stroke="#94a3b8" strokeWidth={2} dash={[8, 4]} />
+                <Rect
+                  width={obj.w}
+                  height={obj.h}
+                  fill="rgba(255,255,255,0.7)"
+                  cornerRadius={10}
+                  stroke="#94a3b8"
+                  strokeWidth={2}
+                  dash={[8, 4]}
+                />
               )}
               {obj.type === 'ellipse' && (
-                <Ellipse x={obj.w / 2} y={obj.h / 2} radiusX={obj.w / 2} radiusY={obj.h / 2} fill={obj.fill || '#bbf7d0'} stroke="#64748b" strokeWidth={2} />
+                <Ellipse
+                  x={obj.w / 2}
+                  y={obj.h / 2}
+                  radiusX={obj.w / 2}
+                  radiusY={obj.h / 2}
+                  fill={obj.fill || '#bbf7d0'}
+                  stroke="#475569"
+                  strokeWidth={1.5}
+                />
               )}
               {obj.type === 'connector' && (
-                <Arrow points={[0, 0, obj.w, obj.h]} stroke="#334155" fill="#334155" strokeWidth={3} pointerLength={10} pointerWidth={10} />
+                <Arrow
+                  points={[0, 0, obj.w, obj.h]}
+                  stroke={obj.fill || '#334155'}
+                  fill={obj.fill || '#334155'}
+                  strokeWidth={3}
+                  pointerLength={10}
+                  pointerWidth={10}
+                />
               )}
-              {obj.type !== 'connector' && (
+              {obj.type === 'pen' && obj.points && (
+                <Line
+                  points={obj.points}
+                  stroke={obj.fill || '#1e293b'}
+                  strokeWidth={3}
+                  tension={0.4}
+                  lineCap="round"
+                  lineJoin="round"
+                />
+              )}
+              {obj.type !== 'connector' && obj.type !== 'pen' && (
                 <Text
                   text={obj.text || ''}
-                  width={obj.w - 20}
-                  x={10}
-                  y={obj.type === 'frame' ? -22 : 12}
+                  width={obj.w - 24}
+                  x={12}
+                  y={obj.type === 'frame' ? -24 : 14}
                   fontSize={obj.type === 'frame' ? 14 : 16}
                   fontStyle={obj.type === 'frame' ? 'bold' : 'normal'}
-                  fill="#1e293b"
+                  fill="#050038"
+                  lineHeight={1.35}
                 />
               )}
             </Group>
           ))}
 
+          {/* Live Draft Preview While Drag-Drawing */}
+          {draftShape && (
+            <Group x={draftShape.x} y={draftShape.y}>
+              {draftShape.type === 'rect' && (
+                <Rect
+                  x={draftShape.w < 0 ? draftShape.w : 0}
+                  y={draftShape.h < 0 ? draftShape.h : 0}
+                  width={Math.abs(draftShape.w)}
+                  height={Math.abs(draftShape.h)}
+                  fill="rgba(191,219,254,0.6)"
+                  stroke="#4262ff"
+                  strokeWidth={2}
+                  cornerRadius={8}
+                />
+              )}
+              {draftShape.type === 'ellipse' && (
+                <Ellipse
+                  x={draftShape.w / 2}
+                  y={draftShape.h / 2}
+                  radiusX={Math.abs(draftShape.w / 2)}
+                  radiusY={Math.abs(draftShape.h / 2)}
+                  fill="rgba(187,247,208,0.6)"
+                  stroke="#4262ff"
+                  strokeWidth={2}
+                />
+              )}
+              {draftShape.type === 'frame' && (
+                <Rect
+                  x={draftShape.w < 0 ? draftShape.w : 0}
+                  y={draftShape.h < 0 ? draftShape.h : 0}
+                  width={Math.abs(draftShape.w)}
+                  height={Math.abs(draftShape.h)}
+                  fill="rgba(255,255,255,0.5)"
+                  stroke="#4262ff"
+                  strokeWidth={2}
+                  dash={[8, 4]}
+                  cornerRadius={10}
+                />
+              )}
+              {draftShape.type === 'connector' && (
+                <Arrow
+                  points={[0, 0, draftShape.w, draftShape.h]}
+                  stroke="#4262ff"
+                  fill="#4262ff"
+                  strokeWidth={3}
+                  pointerLength={10}
+                  pointerWidth={10}
+                />
+              )}
+              {draftShape.type === 'pen' && draftShape.points && (
+                <Line
+                  points={draftShape.points}
+                  stroke="#1e293b"
+                  strokeWidth={3}
+                  tension={0.4}
+                  lineCap="round"
+                  lineJoin="round"
+                />
+              )}
+            </Group>
+          )}
+
+          {/* Corner Resize Handles */}
           <Transformer ref={trRef} rotateEnabled={false} />
 
+          {/* Live Remote User Cursors */}
           {Object.entries(cursors).map(([clientId, cursor]) => (
             <Group key={clientId} x={cursor.x} y={cursor.y}>
               <Circle radius={6} fill={cursor.color} />
-              <Text text={cursor.name} x={10} y={-6} fontSize={13} fontStyle="bold" fill={cursor.color} />
+              <Rect x={10} y={4} width={cursor.name.length * 7 + 12} height={20} fill={cursor.color} cornerRadius={6} />
+              <Text text={cursor.name} x={16} y={8} fontSize={11} fontStyle="bold" fill="#ffffff" />
             </Group>
           ))}
         </Layer>
