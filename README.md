@@ -1,4 +1,4 @@
-# Mirro — Realtime Collaborative Whiteboard with AI Facilitator
+# Mirro: Realtime Collaborative Whiteboard with AI Facilitator
 
 Mirro is an infinite-canvas collaborative whiteboard built for team retrospectives, brainstorming, and system design sessions. Multiple users can edit simultaneously without conflicts, work offline with automatic state merging on reconnect, and invoke an asynchronous AI Facilitator that clusters sticky notes, generates editable diagrams from text, and summarizes boards—with every AI action synced live and undoable per user.
 
