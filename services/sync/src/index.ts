@@ -117,9 +117,10 @@ async function getOrCreateDoc(boardId: string): Promise<Y.Doc> {
         const count = (updateCounts.get(boardId) || 0) + 1;
         updateCounts.set(boardId, count);
 
-        if (count >= 50) {
-          await compactBoard(boardId, doc);
+        if (count >= 5) {
+          await compactBoard(boardId, doc, `Auto-save (${new Date().toLocaleTimeString()})`);
         }
+
       } catch (err) {
         console.error('Failed to persist update:', err);
       }
@@ -216,14 +217,10 @@ app.post('/internal/boards/:boardId/comments', async (req, res) => {
         arr = new Y.Array();
         yComments.set(c.objectId, arr);
       }
-      arr.push([
-        {
-          id: crypto.randomUUID(),
-          author: c.author || 'AI Architect',
-          text: c.text,
-          time: new Date().toLocaleTimeString(),
-        },
-      ]);
+        if (!Array.isArray(arr)) {
+          return res.status(400).json({ error: "Expected an array" });
+        }
+
     }
   }, origin);
 
