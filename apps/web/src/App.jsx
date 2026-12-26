@@ -13,6 +13,7 @@ import {
   ArrowRight,
   Frame,
   Pencil,
+  Eraser,
   Undo2,
   Redo2,
   Wifi,
@@ -32,17 +33,31 @@ import {
   Trash2,
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
-const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:4001';
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:4000').replace(/\/$/, '');
+const WS_BASE = (import.meta.env.VITE_WS_URL || 'ws://localhost:4001').replace(/\/$/, '');
+const DEFAULT_BOARD_ID = '00000000-0000-0000-0000-000000000001';
 const USER_COLORS = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
+
+async function safeJson(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (text.includes('<!DOCTYPE') || text.includes('<html')) {
+      throw new Error('Server is waking up on Render (wait 20s and try again)');
+    }
+    throw new Error(`Invalid server response (${res.status})`);
+  }
+}
 
 export default function App() {
   const params = new URLSearchParams(window.location.search);
-  const initialBoard = params.get('board') || '00000000-0000-0000-0000-000000000001';
+  const urlBoard = params.get('board') || '';
   const initialName = params.get('name') || localStorage.getItem('mirro_user_name') || '';
   const hasDirectLink = Boolean(params.get('name') || params.get('token'));
 
-  const [boardId, setBoardId] = useState(initialBoard);
+  const [boardId, setBoardId] = useState(urlBoard || DEFAULT_BOARD_ID);
+  const [boardInput, setBoardInput] = useState(urlBoard);
   const [userName, setUserName] = useState(initialName);
   const [workspaceName, setWorkspaceName] = useState('Product & Engineering');
   const [hasJoined, setHasJoined] = useState(hasDirectLink);
@@ -54,9 +69,11 @@ export default function App() {
   const [commentsMap, setCommentsMap] = useState({});
   const [commentInput, setCommentInput] = useState('');
   const [notifications, setNotifications] = useState([]);
-  const [selectedId, setSelectedId] = useState(null);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [selectionBox, setSelectionBox] = useState(null);
   const [editingObj, setEditingObj] = useState(null);
   const [tool, setTool] = useState('select');
+  const [penSize, setPenSize] = useState(3);
   const [spacePressed, setSpacePressed] = useState(false);
   const [connected, setConnected] = useState(false);
   const [cursors, setCursors] = useState({});
@@ -64,11 +81,9 @@ export default function App() {
   const [listening, setListening] = useState(false);
   const [draftShape, setDraftShape] = useState(null);
 
-  // Version History Modal state
   const [showHistory, setShowHistory] = useState(false);
   const [snapshots, setSnapshots] = useState([]);
 
-  // Infinite Pan & Zoom state
   const [stageScale, setStageScale] = useState(1);
   const [stagePos, setStagePos] = useState({ x: 0, y: 0 });
 
@@ -82,22 +97,25 @@ export default function App() {
   const shapeRefs = useRef({});
   const trRef = useRef(null);
   const isDrawingRef = useRef(false);
+  const isSelectingRef = useRef(false);
+  const isErasingRef = useRef(false);
 
-  // Attach Transformer resize handles
+  const primarySelectedId = selectedIds.length === 1 ? selectedIds[0] : null;
+
   useEffect(() => {
     if (trRef.current) {
-      const node = selectedId ? shapeRefs.current[selectedId] : null;
-      const selectedObj = objects.find((o) => o.id === selectedId);
-      if (node && selectedObj && selectedObj.type !== 'connector' && selectedObj.type !== 'pen') {
-        trRef.current.nodes([node]);
-      } else {
-        trRef.current.nodes([]);
-      }
+      const nodes = selectedIds
+        .map((id) => {
+          const obj = objects.find((o) => o.id === id);
+          if (!obj || obj.type === 'connector' || obj.type === 'pen') return null;
+          return shapeRefs.current[id];
+        })
+        .filter(Boolean);
+      trRef.current.nodes(nodes);
       trRef.current.getLayer()?.batchDraw();
     }
-  }, [selectedId, objects]);
+  }, [selectedIds, objects]);
 
-  // Keyboard shortcuts (Miro-style)
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = document.activeElement?.tagName;
@@ -107,8 +125,8 @@ export default function App() {
         setSpacePressed(true);
         return;
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
-        deleteObject(selectedId);
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
+        deleteObjects(selectedIds);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -118,7 +136,17 @@ export default function App() {
         return;
       }
 
-      const keyMap = { v: 'select', s: 'sticky', r: 'rect', o: 'ellipse', t: 'text', a: 'connector', p: 'pen', f: 'frame' };
+      const keyMap = {
+        v: 'select',
+        s: 'sticky',
+        r: 'rect',
+        o: 'ellipse',
+        t: 'text',
+        a: 'connector',
+        p: 'pen',
+        e: 'eraser',
+        f: 'frame',
+      };
       if (keyMap[e.key.toLowerCase()]) {
         setTool(keyMap[e.key.toLowerCase()]);
       }
@@ -134,9 +162,8 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [selectedId]);
+  }, [selectedIds]);
 
-  // Connect Yjs CRDT + WebSocket + IndexedDB
   useEffect(() => {
     if (!hasJoined) return;
 
@@ -233,15 +260,14 @@ export default function App() {
     }, userIdRef.current);
   };
 
-  const deleteObject = (id) => {
-    if (!id) return;
+  const deleteObjects = (ids) => {
+    if (!ids || ids.length === 0) return;
     ydocRef.current?.transact(() => {
-      yObjectsRef.current?.delete(id);
+      ids.forEach((id) => yObjectsRef.current?.delete(id));
     }, userIdRef.current);
-    if (selectedId === id) setSelectedId(null);
+    setSelectedIds([]);
   };
 
-  // Helper: Find nearby shape to snap connectors to
   const findNearestShape = (px, py) => {
     return objects.find(
       (o) =>
@@ -253,7 +279,25 @@ export default function App() {
     );
   };
 
-  // Drag-to-Draw & Pen Sketching handlers
+  const eraseAtPoint = (px, py) => {
+    const hit = objects.find((o) => {
+      if (o.type === 'pen' && Array.isArray(o.points)) {
+        for (let i = 0; i < o.points.length; i += 2) {
+          const dx = o.points[i] + (o.x || 0) - px;
+          const dy = o.points[i + 1] + (o.y || 0) - py;
+          if (Math.hypot(dx, dy) < 18) return true;
+        }
+        return false;
+      }
+      const x1 = Math.min(o.x, o.x + (o.w || 0)) - 8;
+      const x2 = Math.max(o.x, o.x + (o.w || 0)) + 8;
+      const y1 = Math.min(o.y, o.y + (o.h || 0)) - 8;
+      const y2 = Math.max(o.y, o.y + (o.h || 0)) + 8;
+      return px >= x1 && px <= x2 && py >= y1 && py <= y2;
+    });
+    if (hit) deleteObjects([hit.id]);
+  };
+
   const getCanvasCoords = (stage) => {
     const pointer = stage.getPointerPosition();
     return {
@@ -263,13 +307,27 @@ export default function App() {
   };
 
   const handleMouseDown = (e) => {
-    if (spacePressed || tool === 'select') {
-      if (e.target === e.target.getStage()) setSelectedId(null);
-      return;
-    }
+    if (spacePressed) return;
 
     const stage = e.target.getStage();
     const { x, y } = getCanvasCoords(stage);
+
+    if (tool === 'eraser') {
+      isErasingRef.current = true;
+      eraseAtPoint(x, y);
+      return;
+    }
+
+    // Rectangular Marquee Multi-Select when dragging on empty canvas with Select tool
+    if (tool === 'select') {
+      if (e.target === stage) {
+        setSelectedIds([]);
+        isSelectingRef.current = true;
+        setSelectionBox({ startX: x, startY: y, x, y, w: 0, h: 0 });
+      }
+      return;
+    }
+
     isDrawingRef.current = true;
 
     if (tool === 'sticky' || tool === 'text') {
@@ -289,7 +347,7 @@ export default function App() {
       ]);
       isDrawingRef.current = false;
       setTool('select');
-      setSelectedId(id);
+      setSelectedIds([id]);
       if (isSticky) {
         setEditingObj({ id, type: 'sticky', x, y, w: 190, h: 190, text: '' });
       }
@@ -304,6 +362,7 @@ export default function App() {
         y: 0,
         w: 100,
         h: 100,
+        strokeWidth: penSize,
         points: [x, y],
         fill: '#1e293b',
       });
@@ -339,7 +398,6 @@ export default function App() {
     const x = (pointer.x - stagePos.x) / stageScale;
     const y = (pointer.y - stagePos.y) / stageScale;
 
-    // Broadcast throttled cursor position
     const now = Date.now();
     if (providerRef.current && now - lastCursorSentRef.current >= 65) {
       lastCursorSentRef.current = now;
@@ -349,6 +407,22 @@ export default function App() {
         x,
         y,
       });
+    }
+
+    if (isErasingRef.current && tool === 'eraser') {
+      eraseAtPoint(x, y);
+      return;
+    }
+
+    if (isSelectingRef.current && selectionBox) {
+      setSelectionBox((prev) => ({
+        ...prev,
+        x: Math.min(prev.startX, x),
+        y: Math.min(prev.startY, y),
+        w: Math.abs(x - prev.startX),
+        h: Math.abs(y - prev.startY),
+      }));
+      return;
     }
 
     if (!isDrawingRef.current || !draftShape) return;
@@ -368,6 +442,32 @@ export default function App() {
   };
 
   const handleMouseUp = () => {
+    if (isErasingRef.current) {
+      isErasingRef.current = false;
+      return;
+    }
+
+    if (isSelectingRef.current && selectionBox) {
+      isSelectingRef.current = false;
+      if (selectionBox.w > 6 && selectionBox.h > 6) {
+        const hits = objects.filter((o) => {
+          const ox1 = Math.min(o.x, o.x + (o.w || 50));
+          const oy1 = Math.min(o.y, o.y + (o.h || 50));
+          const ox2 = Math.max(o.x, o.x + (o.w || 50));
+          const oy2 = Math.max(o.y, o.y + (o.h || 50));
+          return (
+            ox1 <= selectionBox.x + selectionBox.w &&
+            ox2 >= selectionBox.x &&
+            oy1 <= selectionBox.y + selectionBox.h &&
+            oy2 >= selectionBox.y
+          );
+        });
+        setSelectedIds(hits.map((h) => h.id));
+      }
+      setSelectionBox(null);
+      return;
+    }
+
     if (!isDrawingRef.current || !draftShape) return;
     isDrawingRef.current = false;
 
@@ -379,7 +479,6 @@ export default function App() {
       return;
     }
 
-    // Normalize negative width/height if dragged up/left (except connectors)
     let finalObj = { ...draftShape };
     if (finalObj.type !== 'connector') {
       if (finalObj.w < 0) {
@@ -409,12 +508,11 @@ export default function App() {
     }
 
     addBatchObjects([finalObj]);
-    setSelectedId(finalObj.id);
+    setSelectedIds([finalObj.id]);
     setDraftShape(null);
     setTool('select');
   };
 
-  // Move shape + automatically stretch any connected arrows!
   const handleShapeDragMove = (obj, newX, newY) => {
     const dx = newX - obj.x;
     const dy = newY - obj.y;
@@ -462,24 +560,32 @@ export default function App() {
     setStagePos({ x: 0, y: 0 });
   };
 
+  // Scroll wheel / two-finger trackpad pans smoothly; Ctrl+Scroll zooms!
   const handleWheel = (e) => {
     e.evt.preventDefault();
-    const scaleBy = 1.08;
-    const stage = e.target.getStage();
-    const oldScale = stage.scaleX();
-    const pointer = stage.getPointerPosition();
+    if (e.evt.ctrlKey || e.evt.metaKey) {
+      const scaleBy = 1.08;
+      const stage = e.target.getStage();
+      const oldScale = stage.scaleX();
+      const pointer = stage.getPointerPosition();
 
-    const mousePointTo = {
-      x: (pointer.x - stage.x()) / oldScale,
-      y: (pointer.y - stage.y()) / oldScale,
-    };
+      const mousePointTo = {
+        x: (pointer.x - stage.x()) / oldScale,
+        y: (pointer.y - stage.y()) / oldScale,
+      };
 
-    const newScale = Math.min(3, Math.max(0.2, e.evt.deltaY < 0 ? oldScale * scaleBy : oldScale / scaleBy));
-    setStageScale(newScale);
-    setStagePos({
-      x: pointer.x - mousePointTo.x * newScale,
-      y: pointer.y - mousePointTo.y * newScale,
-    });
+      const newScale = Math.min(3, Math.max(0.2, e.evt.deltaY < 0 ? oldScale * scaleBy : oldScale / scaleBy));
+      setStageScale(newScale);
+      setStagePos({
+        x: pointer.x - mousePointTo.x * newScale,
+        y: pointer.y - mousePointTo.y * newScale,
+      });
+    } else {
+      setStagePos((prev) => ({
+        x: prev.x - e.evt.deltaX,
+        y: prev.y - e.evt.deltaY,
+      }));
+    }
   };
 
   const handleEditText = (obj) => {
@@ -493,7 +599,6 @@ export default function App() {
     setEditingObj(null);
   };
 
-  // Voice to Sticky Note (Bonus)
   const handleVoiceToSticky = () => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -531,7 +636,6 @@ export default function App() {
     recognition.start();
   };
 
-  // Templates (G1)
   const insertTemplate = (type) => {
     const baseX = (-stagePos.x + 120) / stageScale;
     const baseY = (-stagePos.y + 110) / stageScale;
@@ -544,21 +648,9 @@ export default function App() {
         { type: 'frame', x: baseX + 660, y: baseY, w: 300, h: 420, text: '🔵 Action Items', fill: '#eff6ff' },
         { type: 'sticky', x: baseX + 690, y: baseY + 50, w: 230, h: 130, text: 'Deploy multi-instance Redis cluster', fill: '#bfdbfe' },
       ]);
-    } else if (type === 'journey') {
-      addBatchObjects([
-        { type: 'frame', x: baseX, y: baseY, w: 960, h: 320, text: 'User Journey Map', fill: '#f8fafc' },
-        { type: 'rect', x: baseX + 30, y: baseY + 60, w: 180, h: 100, text: '1. Discover & Open Link', fill: '#bfdbfe' },
-        { type: 'connector', x: baseX + 215, y: baseY + 110, w: 60, h: 0, text: '', fill: '#334155' },
-        { type: 'rect', x: baseX + 280, y: baseY + 60, w: 180, h: 100, text: '2. Brainstorm Stickies', fill: '#fef08a' },
-        { type: 'connector', x: baseX + 465, y: baseY + 110, w: 60, h: 0, text: '', fill: '#334155' },
-        { type: 'rect', x: baseX + 530, y: baseY + 60, w: 180, h: 100, text: '3. AI Cluster & Diagram', fill: '#ddd6fe' },
-        { type: 'connector', x: baseX + 715, y: baseY + 110, w: 60, h: 0, text: '', fill: '#334155' },
-        { type: 'rect', x: baseX + 780, y: baseY + 60, w: 150, h: 100, text: '4. Export PDF', fill: '#bbf7d0' },
-      ]);
     }
   };
 
-  // Export PNG, SVG, PDF (G1)
   const exportBoard = (format) => {
     if (format === 'png' && stageRef.current) {
       const uri = stageRef.current.toDataURL({ pixelRatio: 2 });
@@ -595,13 +687,17 @@ export default function App() {
   };
 
   const createNewBoard = async () => {
-    const res = await fetch(`${API_BASE}/api/boards`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Team Whiteboard' }),
-    });
-    const data = await res.json();
-    window.location.href = `/?board=${data.board_id}&name=${encodeURIComponent(userName)}`;
+    try {
+      const res = await fetch(`${API_BASE}/api/boards`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Team Whiteboard' }),
+      });
+      const data = await safeJson(res);
+      window.location.href = `/?board=${data.board_id}&name=${encodeURIComponent(userName)}`;
+    } catch (err) {
+      alert(err.message);
+    }
   };
 
   const copyShareLink = () => {
@@ -612,9 +708,13 @@ export default function App() {
 
   const openHistory = async () => {
     setShowHistory(true);
-    const res = await fetch(`${API_BASE}/api/boards/${boardId}/snapshots`);
-    const data = await res.json();
-    setSnapshots(data.snapshots || []);
+    try {
+      const res = await fetch(`${API_BASE}/api/boards/${boardId}/snapshots`);
+      const data = await safeJson(res);
+      setSnapshots(data.snapshots || []);
+    } catch {
+      setSnapshots([]);
+    }
   };
 
   const saveCheckpoint = async () => {
@@ -650,54 +750,61 @@ export default function App() {
         body: JSON.stringify({
           action,
           prompt,
-          selectedIds: selectedId ? [selectedId] : [],
+          selectedIds,
           origin: userIdRef.current,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const { jobId } = await res.json();
+      const { jobId } = await safeJson(res);
 
       const interval = setInterval(async () => {
-        const statusRes = await fetch(`${API_BASE}/api/boards/${boardId}/ai/jobs/${jobId}`);
-        const job = await statusRes.json();
-        setAiStatus(job.progress);
-        if (job.status === 'done' || job.status === 'error') {
-          clearInterval(interval);
-          if (action === 'critique' && objects.length > 0) {
-            const firstNode = objects.find((o) => ['rect', 'ellipse', 'sticky'].includes(o.type));
-            if (firstNode) setSelectedId(firstNode.id);
+        try {
+          const statusRes = await fetch(`${API_BASE}/api/boards/${boardId}/ai/jobs/${jobId}`);
+          const job = await safeJson(statusRes);
+          setAiStatus(job.progress);
+          if (job.status === 'done' || job.status === 'error') {
+            clearInterval(interval);
+            if (action === 'critique' && objects.length > 0) {
+              const firstNode = objects.find((o) => ['rect', 'ellipse', 'sticky'].includes(o.type));
+              if (firstNode) setSelectedIds([firstNode.id]);
+            }
+            setTimeout(() => setAiStatus(''), 2500);
           }
-          setTimeout(() => setAiStatus(''), 2500);
+        } catch (pollErr) {
+          clearInterval(interval);
+          setAiStatus(pollErr.message);
+          setTimeout(() => setAiStatus(''), 3500);
         }
       }, 400);
     } catch (err) {
-      setAiStatus(`AI error: ${err.message}`);
-      setTimeout(() => setAiStatus(''), 3500);
+      setAiStatus(err.message);
+      setTimeout(() => setAiStatus(''), 4000);
     }
   };
 
   const handleAddComment = (e) => {
     e.preventDefault();
-    if (!selectedId || !commentInput.trim()) return;
+    if (!primarySelectedId || !commentInput.trim()) return;
     ydocRef.current?.transact(() => {
-      let arr = yCommentsRef.current?.get(selectedId);
+      let arr = yCommentsRef.current?.get(primarySelectedId);
       if (!(arr instanceof Y.Array)) {
         arr = new Y.Array();
-        yCommentsRef.current?.set(selectedId, arr);
+        yCommentsRef.current?.set(primarySelectedId, arr);
       }
       arr.push([{ id: crypto.randomUUID(), author: userName, text: commentInput.trim(), time: new Date().toLocaleTimeString() }]);
     }, userIdRef.current);
     setCommentInput('');
   };
 
-  // FIRST PAGE: Miro-style Clean Lobby
+  // FIRST PAGE: Clean Lobby with Grayed Placeholders
   if (!hasJoined) {
     const handleEnterBoard = (e) => {
       e.preventDefault();
       const cleanName = userName.trim() || `Guest-${Math.floor(Math.random() * 900 + 100)}`;
+      const chosenBoard = boardInput.trim() || DEFAULT_BOARD_ID;
       setUserName(cleanName);
+      setBoardId(chosenBoard);
       localStorage.setItem('mirro_user_name', cleanName);
-      window.history.replaceState({}, '', `${window.location.pathname}?board=${encodeURIComponent(boardId)}`);
+      window.history.replaceState({}, '', `${window.location.pathname}?board=${encodeURIComponent(chosenBoard)}`);
       setHasJoined(true);
     };
 
@@ -705,13 +812,17 @@ export default function App() {
       const cleanName = userName.trim() || `Guest-${Math.floor(Math.random() * 900 + 100)}`;
       setUserName(cleanName);
       localStorage.setItem('mirro_user_name', cleanName);
-      const res = await fetch(`${API_BASE}/api/boards`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: `${workspaceName} Board` }),
-      });
-      const data = await res.json();
-      window.location.href = `/?board=${data.board_id}&name=${encodeURIComponent(cleanName)}`;
+      try {
+        const res = await fetch(`${API_BASE}/api/boards`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: `${workspaceName} Board` }),
+        });
+        const data = await safeJson(res);
+        window.location.href = `/?board=${data.board_id}&name=${encodeURIComponent(cleanName)}`;
+      } catch (err) {
+        alert(err.message);
+      }
     };
 
     return (
@@ -731,7 +842,7 @@ export default function App() {
               required
               value={userName}
               onChange={(e) => setUserName(e.target.value)}
-              placeholder="Enter your display name"
+              placeholder="e.g., Shruti"
               style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14 }}
             />
           </div>
@@ -750,11 +861,12 @@ export default function App() {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#334155', marginBottom: 6 }}>Board ID</label>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#334155', marginBottom: 6 }}>Board ID (Optional)</label>
             <input
-              value={boardId}
-              onChange={(e) => setBoardId(e.target.value)}
-              style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13, color: '#475569' }}
+              value={boardInput}
+              onChange={(e) => setBoardInput(e.target.value)}
+              placeholder="Paste invite Board ID or leave blank for shared room"
+              style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
             />
           </div>
 
@@ -770,7 +882,6 @@ export default function App() {
     );
   }
 
-  // Viewport Culling for smooth 60FPS at 2,000+ objects
   const visibleObjects = objects.filter((obj) => {
     const viewLeft = -stagePos.x / stageScale - 250;
     const viewTop = -stagePos.y / stageScale - 250;
@@ -797,7 +908,7 @@ export default function App() {
         backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
         backgroundPosition: `${stagePos.x}px ${stagePos.y}px`,
         fontFamily: 'Inter, system-ui, sans-serif',
-        cursor: spacePressed ? 'grab' : tool === 'select' ? 'default' : 'crosshair',
+        cursor: spacePressed ? 'grab' : tool === 'eraser' ? 'cell' : tool === 'select' ? 'default' : 'crosshair',
       }}
     >
       {/* TOP LEFT: Miro Brand & Board Header */}
@@ -844,7 +955,6 @@ export default function App() {
           <button onClick={() => exportBoard('pdf')} style={{ padding: '4px 6px', borderRadius: 5, border: '1px solid #e2e8f0', background: 'white', cursor: 'pointer', fontSize: 11 }}>PDF</button>
         </div>
 
-        {/* Avatar Badge */}
         <div
           onClick={() => {
             const next = window.prompt('Change display name:', userName);
@@ -873,13 +983,14 @@ export default function App() {
       {/* LEFT VERTICAL TOOL DOCK */}
       <div style={{ position: 'fixed', left: 16, top: '50%', transform: 'translateY(-50%)', zIndex: 20, background: 'white', padding: '10px 8px', borderRadius: 14, boxShadow: '0 4px 20px rgba(5,0,56,0.1)', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {[
-          { id: 'select', icon: MousePointer2, label: 'Select / Pan (V or Space+Drag)' },
+          { id: 'select', icon: MousePointer2, label: 'Select / Drag Box to Multi-Select (V)' },
           { id: 'sticky', icon: StickyNote, label: 'Sticky Note (S)' },
           { id: 'rect', icon: Square, label: 'Rectangle — Drag to draw (R)' },
           { id: 'ellipse', icon: CircleIcon, label: 'Circle — Drag to draw (O)' },
           { id: 'text', icon: Type, label: 'Text (T)' },
-          { id: 'connector', icon: ArrowRight, label: 'Smart Connector — Drag between shapes (A)' },
+          { id: 'connector', icon: ArrowRight, label: 'Smart Connector (A)' },
           { id: 'pen', icon: Pencil, label: 'Freehand Pen (P)' },
+          { id: 'eraser', icon: Eraser, label: 'Eraser — Click or drag to erase (E)' },
           { id: 'frame', icon: Frame, label: 'Frame — Drag to draw (F)' },
         ].map((item) => {
           const Icon = item.icon;
@@ -905,6 +1016,30 @@ export default function App() {
             </button>
           );
         })}
+
+        {/* Pen Thickness Selector when Pen is active */}
+        {tool === 'pen' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 0', borderTop: '1px solid #e2e8f0', borderBottom: '1px solid #e2e8f0' }}>
+            {[2, 5, 10].map((size) => (
+              <button
+                key={size}
+                onClick={() => setPenSize(size)}
+                title={`Pen thickness ${size}px`}
+                style={{
+                  padding: '4px',
+                  borderRadius: 6,
+                  border: penSize === size ? '1.5px solid #4262ff' : '1px solid transparent',
+                  background: penSize === size ? '#eff6ff' : 'transparent',
+                  cursor: 'pointer',
+                  fontSize: 10,
+                  fontWeight: 700,
+                }}
+              >
+                {size}px
+              </button>
+            ))}
+          </div>
+        )}
 
         <div style={{ height: 1, background: '#e2e8f0', margin: '2px 0' }} />
 
@@ -935,8 +1070,9 @@ export default function App() {
         </button>
       </div>
 
-      {/* BOTTOM RIGHT: Zoom & Undo/Redo Controls */}
+      {/* BOTTOM RIGHT: Scroll Hint + Zoom & Undo/Redo Controls */}
       <div style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 20, background: 'white', padding: '6px 10px', borderRadius: 12, boxShadow: '0 4px 16px rgba(5,0,56,0.1)', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ fontSize: 11, color: '#64748b', marginRight: 4 }}>Scroll to pan · Ctrl+Scroll to zoom</span>
         <button onClick={() => undoManagerRef.current?.undo()} title="Undo (Ctrl+Z)" style={{ padding: 6, border: 'none', background: 'transparent', cursor: 'pointer', color: '#334155' }}>
           <Undo2 size={17} />
         </button>
@@ -985,54 +1121,58 @@ export default function App() {
         </div>
       )}
 
-      {/* Selected Object Floating Palette & Comments Sidebar */}
-      {selectedId && (
+      {/* Selected Object(s) Floating Palette & Comments Sidebar */}
+      {selectedIds.length > 0 && (
         <div style={{ position: 'fixed', top: 62, right: 16, width: 280, background: 'white', borderRadius: 12, boxShadow: '0 8px 24px rgba(5,0,56,0.14)', border: '1px solid #e2e8f0', padding: 14, zIndex: 25 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, paddingBottom: 10, borderBottom: '1px solid #e2e8f0' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: primarySelectedId ? 12 : 0, paddingBottom: primarySelectedId ? 10 : 0, borderBottom: primarySelectedId ? '1px solid #e2e8f0' : 'none' }}>
             <div style={{ display: 'flex', gap: 5 }}>
               {['#fef08a', '#bfdbfe', '#bbf7d0', '#fbcfe8', '#ddd6fe', '#fed7aa', '#fca5a5'].map((c) => (
                 <button
                   key={c}
-                  onClick={() => updateObjectField(selectedId, { fill: c })}
+                  onClick={() => selectedIds.forEach((id) => updateObjectField(id, { fill: c }))}
                   title="Change Color"
                   style={{ width: 20, height: 20, borderRadius: '50%', background: c, border: '1px solid #94a3b8', cursor: 'pointer' }}
                 />
               ))}
             </div>
             <button
-              onClick={() => deleteObject(selectedId)}
-              title="Delete (Del)"
+              onClick={() => deleteObjects(selectedIds)}
+              title="Delete Selected (Del)"
               style={{ padding: '4px 8px', borderRadius: 6, border: 'none', background: '#fee2e2', color: '#dc2626', fontSize: 11, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3 }}
             >
-              <Trash2 size={12} /> Delete
+              <Trash2 size={12} /> Delete ({selectedIds.length})
             </button>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13, color: '#050038', marginBottom: 8 }}>
-            <MessageSquare size={15} /> Comments & AI Critique
-          </div>
-          <div style={{ maxHeight: 190, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
-            {(commentsMap[selectedId] || []).map((c) => (
-              <div key={c.id} style={{ background: c.author === 'AI System Architect' ? '#f5f3ff' : '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
-                <strong>{c.author}</strong> <span style={{ color: '#94a3b8' }}>{c.time}</span>
-                <div style={{ marginTop: 2 }}>{c.text}</div>
+          {primarySelectedId && (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13, color: '#050038', marginBottom: 8 }}>
+                <MessageSquare size={15} /> Comments & AI Critique
               </div>
-            ))}
-            {(commentsMap[selectedId] || []).length === 0 && (
-              <div style={{ color: '#94a3b8', fontSize: 12 }}>No comments yet. Mention teammates with @Name.</div>
-            )}
-          </div>
-          <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 6 }}>
-            <input
-              value={commentInput}
-              onChange={(e) => setCommentInput(e.target.value)}
-              placeholder="Write a comment..."
-              style={{ flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
-            />
-            <button type="submit" style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#4262ff', color: 'white', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
-              Post
-            </button>
-          </form>
+              <div style={{ maxHeight: 190, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
+                {(commentsMap[primarySelectedId] || []).map((c) => (
+                  <div key={c.id} style={{ background: c.author === 'AI System Architect' ? '#f5f3ff' : '#f8fafc', padding: 8, borderRadius: 8, fontSize: 12 }}>
+                    <strong>{c.author}</strong> <span style={{ color: '#94a3b8' }}>{c.time}</span>
+                    <div style={{ marginTop: 2 }}>{c.text}</div>
+                  </div>
+                ))}
+                {(commentsMap[primarySelectedId] || []).length === 0 && (
+                  <div style={{ color: '#94a3b8', fontSize: 12 }}>No comments yet. Mention teammates with @Name.</div>
+                )}
+              </div>
+              <form onSubmit={handleAddComment} style={{ display: 'flex', gap: 6 }}>
+                <input
+                  value={commentInput}
+                  onChange={(e) => setCommentInput(e.target.value)}
+                  placeholder="Write a comment..."
+                  style={{ flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                />
+                <button type="submit" style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#4262ff', color: 'white', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+                  Post
+                </button>
+              </form>
+            </>
+          )}
         </div>
       )}
 
@@ -1072,11 +1212,12 @@ export default function App() {
       )}
 
       {/* Infinite Pan & Zoom Canvas */}
+      {/* Infinite Pan & Zoom Canvas */}
       <Stage
         ref={stageRef}
         width={window.innerWidth}
         height={window.innerHeight}
-        draggable={tool === 'select' || spacePressed}
+        draggable={spacePressed}
         scaleX={stageScale}
         scaleY={stageScale}
         x={stagePos.x}
@@ -1108,7 +1249,17 @@ export default function App() {
               draggable={tool === 'select' && !spacePressed}
               onClick={(e) => {
                 e.cancelBubble = true;
-                setSelectedId(obj.id);
+                if (tool === 'eraser') {
+                  deleteObjects([obj.id]);
+                  return;
+                }
+                if (e.evt.shiftKey) {
+                  setSelectedIds((prev) =>
+                    prev.includes(obj.id) ? prev.filter((i) => i !== obj.id) : [...prev, obj.id]
+                  );
+                } else {
+                  setSelectedIds([obj.id]);
+                }
               }}
               onDblClick={() => handleEditText(obj)}
               onDragMove={(e) => {
@@ -1193,7 +1344,7 @@ export default function App() {
                 <Line
                   points={obj.points}
                   stroke={obj.fill || '#1e293b'}
-                  strokeWidth={3}
+                  strokeWidth={obj.strokeWidth || 3}
                   tension={0.4}
                   lineCap="round"
                   lineJoin="round"
@@ -1213,6 +1364,20 @@ export default function App() {
               )}
             </Group>
           ))}
+
+          {/* Rectangular Marquee Selection Box */}
+          {selectionBox && (
+            <Rect
+              x={selectionBox.x}
+              y={selectionBox.y}
+              width={selectionBox.w}
+              height={selectionBox.h}
+              fill="rgba(66, 98, 255, 0.12)"
+              stroke="#4262ff"
+              strokeWidth={1.5}
+              dash={[4, 4]}
+            />
+          )}
 
           {/* Live Draft Preview While Drag-Drawing */}
           {draftShape && (
@@ -1267,7 +1432,7 @@ export default function App() {
                 <Line
                   points={draftShape.points}
                   stroke="#1e293b"
-                  strokeWidth={3}
+                  strokeWidth={draftShape.strokeWidth || 3}
                   tension={0.4}
                   lineCap="round"
                   lineJoin="round"
@@ -1292,3 +1457,4 @@ export default function App() {
     </div>
   );
 }
+
